@@ -26,6 +26,7 @@ const wordFilterManager = require('./wordFilterManager');
 const discordBotPool    = require('./discordBotPool');
 const autoLinkManager   = require('./autoLinkManager');
 const promoManager      = require('./promoManager');
+const botBlasterManager = require('./botBlasterManager');
 
 // ─── Multer: Watermark upload ─────────────────────────────────
 const storage = multer.diskStorage({
@@ -62,6 +63,28 @@ const uploadTemplate = multer({
   },
 });
 
+// ─── Multer: Multi-Bot Blaster images upload ─────────────────
+const blastImagesStorage = multer.diskStorage({
+  destination: (_, __, cb) => {
+    const dir = path.join(__dirname, '..', 'data', 'blast-images');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (_, file, cb) => {
+    const ext = path.extname(file.originalname) || '.png';
+    const safeName = `blast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`;
+    cb(null, safeName);
+  },
+});
+const uploadBlastImages = multer({
+  storage: blastImagesStorage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_, file, cb) => {
+    if (['image/png','image/jpeg','image/webp','image/gif'].includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Only PNG, JPG, WEBP, or GIF allowed'));
+  },
+});
+
 // ─── SSE Clients ─────────────────────────────────────────────
 const sseClients = new Set();
 const eventBuffer = [];   // Rolling buffer (max 300) for polling fallback
@@ -90,6 +113,7 @@ function pushEvent(type, message) {
 // Hubungkan autoLinkManager ke SSE activity pusher
 autoLinkManager.setPushEventFn(pushEvent);
 promoManager.setPushEventFn(pushEvent);
+botBlasterManager.setPushEventFn(pushEvent);
 
 // ─── Main ────────────────────────────────────────────────────
 const FORBIDDEN_PORTS = [5005, 3000, 5000, 3333, 5080, 8080];
@@ -112,6 +136,11 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   const downloadsDir = path.join(__dirname, '..', 'public', 'downloads');
   if (!require('fs').existsSync(downloadsDir)) require('fs').mkdirSync(downloadsDir, { recursive: true });
   app.use('/downloads', express.static(downloadsDir));
+
+  // Serve gambar template Multi-Bot Blaster
+  const blastImagesDir = path.join(__dirname, '..', 'data', 'blast-images');
+  if (!fs.existsSync(blastImagesDir)) fs.mkdirSync(blastImagesDir, { recursive: true });
+  app.use('/blast-images', express.static(blastImagesDir));
 
   // Cleanup task for public/downloads files older than 24 hours
   setInterval(() => {
@@ -1188,6 +1217,147 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   app.post('/api/promo/logs/clear', (_, res) => {
     promoManager.clearLogs();
     res.json({ success: true });
+  });
+
+  // ── Multi-Bot Server Blaster (Official Bots, Zero Delay) ────
+  app.get('/api/blaster/state', (_, res) => {
+    res.json(botBlasterManager.getState());
+  });
+
+  app.post('/api/blaster/settings', (req, res) => {
+    try {
+      const config = botBlasterManager.updateSettings(req.body || {});
+      res.json({ success: true, config });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/blaster/bots', async (_, res) => {
+    try {
+      const bots = await botBlasterManager.listOfficialBots();
+      res.json(bots);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/blaster/guilds', async (_, res) => {
+    try {
+      const guilds = await botBlasterManager.scanGuilds();
+      res.json({ success: true, guilds });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/blaster/channels/scan', async (req, res) => {
+    try {
+      const result = await botBlasterManager.scanGuildChannels(req.body?.guildId);
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/blaster/texts', (req, res) => {
+    try {
+      const item = botBlasterManager.addText(req.body?.content);
+      res.json({ success: true, item });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/blaster/texts/bulk', (req, res) => {
+    try {
+      const added = botBlasterManager.addBulkTexts(req.body?.rawText, req.body?.delimiter || 'auto');
+      res.json({ success: true, addedCount: added.length, items: added });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/blaster/texts/:id', (req, res) => {
+    try {
+      const item = botBlasterManager.updateText(req.params.id, req.body || {});
+      res.json({ success: true, item });
+    } catch (err) {
+      res.status(404).json({ error: err.message });
+    }
+  });
+
+  app.delete('/api/blaster/texts/:id', (req, res) => {
+    const ok = botBlasterManager.removeText(req.params.id);
+    if (ok) res.json({ success: true });
+    else res.status(404).json({ error: 'Template teks tidak ditemukan.' });
+  });
+
+  app.delete('/api/blaster/texts', (_, res) => {
+    botBlasterManager.clearTexts();
+    res.json({ success: true });
+  });
+
+  app.post('/api/blaster/images', uploadBlastImages.array('images', 50), (req, res) => {
+    try {
+      const added = botBlasterManager.addUploadedImages(req.files || [], req.body?.caption || '');
+      pushEvent('info', `🖼️ ${added.length} gambar diunggah ke Bank Multi-Bot Blaster`);
+      res.json({ success: true, addedCount: added.length, items: added });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/blaster/images/url', (req, res) => {
+    try {
+      const added = botBlasterManager.addImageUrls(req.body?.urls, req.body?.caption || '');
+      res.json({ success: true, addedCount: added.length, items: added });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/blaster/images/:id', (req, res) => {
+    try {
+      const item = botBlasterManager.updateImage(req.params.id, req.body || {});
+      res.json({ success: true, item });
+    } catch (err) {
+      res.status(404).json({ error: err.message });
+    }
+  });
+
+  app.delete('/api/blaster/images/:id', (req, res) => {
+    const ok = botBlasterManager.removeImage(req.params.id);
+    if (ok) res.json({ success: true });
+    else res.status(404).json({ error: 'Gambar tidak ditemukan.' });
+  });
+
+  app.delete('/api/blaster/images', (_, res) => {
+    botBlasterManager.clearImages();
+    res.json({ success: true });
+  });
+
+  app.post('/api/blaster/send', async (req, res) => {
+    try {
+      const result = await botBlasterManager.executeBlast(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/blaster/abort', (_, res) => {
+    const stopped = botBlasterManager.abortBlast();
+    res.json({ success: true, stopped });
+  });
+
+  app.post('/api/blaster/delete', async (req, res) => {
+    try {
+      const result = await botBlasterManager.deleteSentMessages({ batchId: req.body?.batchId || null });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   // ── Restart ──────────────────────────────────────────────────

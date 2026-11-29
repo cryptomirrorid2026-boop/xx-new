@@ -20,6 +20,7 @@ const forwardQueue      = require('../utils/forwardQueue');
 const logger            = require('../utils/logger');
 const os                = require('os');
 const mappingStore      = require('../utils/mappingStore');
+const botBlasterManager = require('../utils/botBlasterManager');
 
 /**
  * Format angka dengan pemisah ribuan
@@ -495,6 +496,11 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       `   <i>└ Gunakan <code>/ai off</code> untuk forward media INSTAN & super cepat!</i>`,
       `🔹 /clearstore - Hapus cache (lega-in RAM)`,
       `🔹 /restart - Restart bot (butuh PM2)`,
+      ``,
+      `⚡ <b>MULTI-BOT SERVER BLASTER</b>`,
+      `🔸 /blaststatus - Cek status bot, template, & pesan aktif blaster`,
+      `🔸 /blast <code>[jmlTeks] [jmlGambar]</code> - Kirim cepat tanpa delay ke server`,
+      `🔸 /blastdel - Hapus cepat semua hasil kiriman blaster (aman, tak hapus chat lain)`,
       ``,
       `📌 <i>Tips: Command tanpa ID (contoh: <code>/mute</code>) akan menampilkan panduan / daftar ID.</i>`,
     ].join('\n'));
@@ -1120,6 +1126,81 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       `📂 <b>Uptime Process:</b> ${(process.uptime() / 60).toFixed(1)} menit`,
     ].join('\n'));
     logger.bot('Admin request: /sysinfo');
+  });
+
+  // ─── /blaststatus ────────────────────────────────────────────────────────────
+  pollingBot.onText(/^\/blaststatus/, async (msg) => {
+    if (!isAdminDM(msg)) return;
+    const state = botBlasterManager.getState();
+    const bots = await botBlasterManager.listOfficialBots();
+    const validBots = bots.filter(b => b.valid).length;
+    const activeTexts = state.config.texts.filter(t => t.enabled).length;
+    const activeImages = state.config.images.filter(i => i.enabled).length;
+    const targetChCount = state.config.useAllChannels
+      ? (state.config.scannedChannels.length || 'Semua channel')
+      : state.config.selectedChannelIds.length;
+
+    reply(msg.chat.id, [
+      `⚡ <b>Status Multi-Bot Server Blaster</b>`,
+      ``,
+      `🏠 <b>Server Target:</b> ${state.config.guildName || state.config.guildId || 'Belum diatur'}`,
+      `🤖 <b>Official Bots Valid:</b> ${validBots}`,
+      `📡 <b>Channel Target:</b> ${targetChCount}`,
+      `📝 <b>Bank Teks Aktif:</b> ${activeTexts} | 🎯 Set Kirim: ${state.config.textCount}`,
+      `🖼️ <b>Bank Gambar Aktif:</b> ${activeImages} | 🎯 Set Kirim: ${state.config.imageCount}`,
+      `💬 <b>Pesan Blaster Tersimpan di Server:</b> ${state.runtime.activeMessageCount}`,
+      ``,
+      `🔸 Jalankan <code>/blast</code> atau <code>/blast 20 10</code> untuk kirim cepat tanpa delay.`,
+      `🔸 Jalankan <code>/blastdel</code> untuk hapus cepat seluruh hasil blaster saja.`,
+    ].join('\n'));
+  });
+
+  // ─── /blast [textCount] [imageCount] ─────────────────────────────────────────
+  pollingBot.onText(/^\/blast(?:\s+(\d+))?(?:\s+(\d+))?$/, async (msg, match) => {
+    if (!isAdminDM(msg)) return;
+    const overrides = {};
+    if (match[1] !== undefined) overrides.textCount = parseInt(match[1], 10);
+    if (match[2] !== undefined) overrides.imageCount = parseInt(match[2], 10);
+
+    await reply(msg.chat.id, `🚀 <b>Memulai Multi-Bot Blast tanpa delay...</b>`);
+    try {
+      const res = await botBlasterManager.executeBlast(overrides);
+      const b = res.batch;
+      await reply(msg.chat.id, [
+        `✅ <b>Multi-Bot Blast Selesai dalam ${(b.durationMs / 1000).toFixed(2)}s!</b>`,
+        ``,
+        `🏠 <b>Server:</b> ${b.guildName}`,
+        `📝 <b>Teks Terkirim:</b> ${b.sentText} / ${b.requestedText}`,
+        `🖼️ <b>Gambar Terkirim:</b> ${b.sentImage} / ${b.requestedImage}`,
+        `❌ <b>Gagal:</b> ${b.failed}`,
+        `📌 <b>Total Pesan Tersimpan (siap hapus):</b> ${res.activeMessageCount}`,
+        ``,
+        `🗑️ Ketik <code>/blastdel</code> untuk hapus cepat semua hasil ini tanpa menyentuh chat lain.`,
+      ].join('\n'));
+    } catch (err) {
+      await reply(msg.chat.id, `❌ <b>Gagal menjalankan Blast:</b>\n<code>${err.message}</code>`);
+    }
+  });
+
+  // ─── /blastdel ───────────────────────────────────────────────────────────────
+  pollingBot.onText(/^\/blastdel/, async (msg) => {
+    if (!isAdminDM(msg)) return;
+    await reply(msg.chat.id, `⚡ <b>Menghapus seluruh pesan hasil blaster secara paralel tanpa delay...</b>`);
+    try {
+      const res = await botBlasterManager.deleteSentMessages();
+      await reply(msg.chat.id, [
+        `✅ <b>Hapus Cepat Selesai dalam ${(res.durationMs / 1000).toFixed(2)}s!</b>`,
+        ``,
+        `🗑️ <b>Berhasil Dihapus:</b> ${res.deleted}`,
+        `👻 <b>Sudah Hilang Sebelumnya:</b> ${res.alreadyGone}`,
+        `❌ <b>Gagal:</b> ${res.failed}`,
+        `📌 <b>Sisa Tersimpan:</b> ${res.remainingActive}`,
+        ``,
+        `🛡️ <i>Chat asli lain di channel tidak disentuh.</i>`,
+      ].join('\n'));
+    } catch (err) {
+      await reply(msg.chat.id, `❌ <b>Gagal hapus hasil blast:</b>\n<code>${err.message}</code>`);
+    }
   });
 }
 

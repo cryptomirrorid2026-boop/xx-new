@@ -102,6 +102,8 @@ mirror bot forward V5,1/
 │   ├── mutedChannels.js      # Penyimpan channel yang sedang di-mute sementara
 │   ├── imageHashStore.js     # Database hash gambar untuk memblokir gambar identik berulang
 │   ├── promoManager.js       # Penjadwal otomatisasi promosi berkala
+│   ├── botBlasterManager.js  # Engine Multi-Bot Official Blaster & Selective Instant Deleter
+│   ├── discordBotPool.js     # Manager token Official Bot Discord (REST v10, kirim, bulk-delete)
 │   ├── envManager.js         # Helper pembacaan & modifikasi file .env
 │   ├── logger.js             # Logger aplikasi terstruktur berbasis Winston
 │   └── stats.js              # Kolektor metrik performa (pesan sukses, gagal, spam)
@@ -110,6 +112,10 @@ mirror bot forward V5,1/
 │   ├── messages.db           # File SQLite database pesan aktif (WAL mode)
 │   ├── channels.json         # Mapping konfigurasi channel aktif (DC ➔ TG)
 │   ├── tg-to-dc-channels.json# Mapping konfigurasi mirror Telegram ke Discord
+│   ├── discord-bots.json     # Token Official Bot Discord (dalam pool, gitignored)
+│   ├── bot-blaster.json      # Konfigurasi & bank template teks/gambar Multi-Bot Blaster
+│   ├── bot-blast-history.json# Daftar ID pesan terkirim untuk hapus selektif cepat
+│   ├── blast-images/         # Folder gambar upload template Multi-Bot Blaster (gitignored)
 │   ├── categoryDelays.json   # Konfigurasi delay forward per kategori
 │   ├── blockedUsers.json     # Data user terblokir
 │   ├── crop-settings.json    # Pengaturan crop gambar
@@ -121,7 +127,8 @@ mirror bot forward V5,1/
 ├── public/                   # Frontend Web Dashboard (Single Page Application)
 │   ├── index.html            # Markup antarmuka dashboard
 │   ├── style.css             # Tema styling modern (Dark mode glassmorphism)
-│   └── script.js             # Logika interaktif UI, AJAX, filter status, SSE listener
+│   ├── script.js             # Logika interaktif UI, AJAX, filter status, SSE listener
+│   └── blaster.js            # Kontroler UI tab Multi-Bot Server Blaster
 │
 └── logs/                     # File log harian (Winston Daily Rotate)
 ```
@@ -174,15 +181,30 @@ mirror bot forward V5,1/
    - Log real-time melalui Server-Sent Events (SSE).
 
 9. **Manajemen Command Telegram:**
-   - Perintah admin via bot Telegram: `/dashboard`, `/status`, `/ping`, `/stats`, `/addchannel`, `/delchannel`.
+   - Perintah admin via bot Telegram: `/dashboard`, `/status`, `/ping`, `/stats`, `/addchannel`, `/delchannel`, `/blast`, `/blastdel`, `/blaststatus`.
+
+10. **Multi-Bot Server Blaster (Official Bots, Zero Delay & Selective Delete):**
+    - Memanfaatkan banyak **Official Discord Bot** di `discordBotPool` secara paralel (REST v10).
+    - Bank template lengkap: banyak template teks (dukungan bulk paste `---`/per-baris + Spintax `{a|b}`) dan banyak gambar (multi-file upload + URL gambar).
+    - Kontrol penuh jumlah pesan teks & jumlah pesan gambar, serta mode gambar (murni gambar / dengan teks acak / caption khusus).
+    - Distribusi acak merata per bot ke seluruh text channel server dengan konten berbeda-beda **tanpa delay buatan**.
+    - Fitur **Hapus Cepat Tanpa Delay** secara selektif (menggunakan Discord `bulk-delete` paralel 100 pesan/request + fallback delete satuan) yang **hanya menghapus ID pesan hasil blaster** tanpa menyentuh chat asli di channel.
 
 ---
 
 ## 4. Perubahan Kode Terakhir yang Dilakukan
 
-Berdasarkan riwayat commit git terakhir:
+Berdasarkan perubahan terbaru:
 
-1. **Commit `b34df7e` — `feat: add multi-token fallback forwarding and update gitignore`:**
+1. **Fitur Baru — Multi-Bot Server Blaster (`utils/botBlasterManager.js`, `public/blaster.js`, dll.):**
+   - **`utils/discordBotPool.js`:** Menambahkan dukungan `multipart/form-data` (`sendChannelMessage`), `getBotGuilds()`, `getGuildChannelsAcrossBots()`, `deleteChannelMessage()`, `bulkDeleteChannelMessages()`, serta pengembalian rate-limit headers (`x-ratelimit-remaining`, `x-ratelimit-reset-after`).
+   - **`utils/botBlasterManager.js`:** Engine baru untuk pengiriman cepat paralel multi-bot tanpa delay dengan pembagian antrean adil antar bot, dek non-repetitif per konten, pelacakan ID pesan ke `data/bot-blast-history.json`, dan hapus cepat selektif paralel tanpa delay.
+   - **`utils/webServer.js`:** Menambahkan route `/api/blaster/*` dan static serve `/blast-images` + multer upload multi-file gambar ke `data/blast-images/`.
+   - **`public/index.html`, `public/style.css`, `public/script.js`, `public/blaster.js`:** Menambahkan tab *Multi-Bot Blaster* lengkap dengan manajemen bot, scanner server/channel, bank teks & gambar, kontrol jumlah kirim, progress live SSE, dan tombol hapus selektif.
+   - **`handlers/telegramCommands.js`:** Menambahkan perintah admin `/blaststatus`, `/blast [teks] [gambar]`, dan `/blastdel`.
+   - **`.gitignore`:** Menambahkan `data/blast-images/`.
+
+2. **Commit `b34df7e` — `feat: add multi-token fallback forwarding and update gitignore`:**
    - **`handlers/messageHandler.js`:** Menambahkan blok penanganan fallback multi-token di dalam blok `catch (err)` pada `handleNewMessage`. Jika error bersifat *account-related* (`missing access`, `401`, `403`, `not found`), sistem memanggil `discordRegistry.findClientsForChannel` dan mencoba akun Discord lain yang memiliki akses ke channel tersebut.
    - **`utils/discordRegistry.js`:** Menambahkan fungsi `findClientsForChannel(channelId, excludeClient)` untuk mencari instance client yang memiliki akses cache ke channel target.
    - **`.gitignore`:** Menambahkan aturan pengabaian file `patch_*.js` dan `fix_*.js` untuk menjamin keamanan dari *GitHub Secret Scanning / Push Protection*.
@@ -292,4 +314,5 @@ ENABLE_AI_WATERMARK=false
 
 ---
 *Dokumen ini dibuat otomatis sebagai panduan kontekstual AI dan developer.*  
-*Terakhir diperbarui: 16 November 2026.*
+*Terakhir diperbarui: 29 November 2026.*
+

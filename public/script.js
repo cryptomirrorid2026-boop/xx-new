@@ -198,6 +198,7 @@ navLinks.forEach(link => {
         if (target === 'wordfilter') loadWordFilter();
         if (target === 'antispam') loadAntiSpam();
         if (target === 'promo') loadPromo();
+        if (target === 'blaster' && typeof window.loadBlaster === 'function') window.loadBlaster();
         if (target === 'activity') { document.getElementById('activity-badge').style.display = 'none'; }
     });
 });
@@ -2086,6 +2087,7 @@ function connectSSE() {
             try {
                 const ev = JSON.parse(e.data);
                 addLogEntry(ev);
+                window.dispatchEvent(new CustomEvent('nexus-sse', { detail: ev }));
                 if (ev.type === 'channel_health_updated' || ev.type === 'channels_updated') {
                     loadChannels();
                 }

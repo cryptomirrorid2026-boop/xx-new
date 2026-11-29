@@ -9,10 +9,11 @@
 
 'use strict';
 
-const fs     = require('fs');
-const path   = require('path');
-const axios  = require('axios');
-const logger = require('./logger');
+const fs       = require('fs');
+const path     = require('path');
+const axios    = require('axios');
+const FormData = require('form-data');
+const logger   = require('./logger');
 
 const BOTS_FILE = path.join(__dirname, '..', 'data', 'discord-bots.json');
 const DISCORD_API_BASE = 'https://discord.com/api/v10';
@@ -90,9 +91,9 @@ class DiscordBotPool {
   }
 
   /**
-   * Helper request ke Discord API dengan token bot tertentu
+   * Helper request lengkap ke Discord API (mengembalikan { data, headers })
    */
-  async _request(token, method, endpoint, data = null, retryCount = 0) {
+  async _requestWithHeaders(token, method, endpoint, data = null, retryCount = 0, isMultipart = false) {
     try {
       const headers = {
         'Authorization': `Bot ${token}`,
@@ -102,30 +103,46 @@ class DiscordBotPool {
         method,
         url: `${DISCORD_API_BASE}${endpoint}`,
         headers,
-        timeout: 20000,
+        timeout: 25000,
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
       };
       if (data && method.toUpperCase() !== 'GET') {
-        headers['Content-Type'] = 'application/json';
-        axiosConfig.data = data;
+        if (isMultipart) {
+          Object.assign(headers, data.getHeaders());
+          axiosConfig.data = data;
+        } else {
+          headers['Content-Type'] = 'application/json';
+          axiosConfig.data = data;
+        }
       }
       const res = await axios(axiosConfig);
-      return res.data;
+      return { data: res.data, headers: res.headers || {} };
     } catch (err) {
       const status = err.response?.status;
-      if (status === 429 && retryCount < 3) {
-        const retryAfter = Math.ceil((err.response.data?.retry_after || 1) * 1000);
+      if (status === 429 && retryCount < 4) {
+        const rawRetry = err.response.data?.retry_after ?? err.response.headers?.['retry-after'] ?? 1;
+        const retryAfter = Math.ceil(Number(rawRetry) * 1000) + 50;
         logger.warn(`DiscordBotPool: Rate limited (429) pada endpoint ${endpoint}. Tunggu ${retryAfter}ms...`);
         await new Promise(r => setTimeout(r, retryAfter));
-        return this._request(token, method, endpoint, data, retryCount + 1);
+        return this._requestWithHeaders(token, method, endpoint, data, retryCount + 1, isMultipart);
       }
       if ([500, 502, 503, 504].includes(status) && retryCount < 3) {
-        const delay = (retryCount + 1) * 1500;
-        logger.warn(`DiscordBotPool: Discord API gateway error (${status}) pada ${endpoint}. Mencoba ulang dalam ${delay}ms... (Percobaan ${retryCount + 1}/3)`);
+        const delay = (retryCount + 1) * 1000;
+        logger.warn(`DiscordBotPool: Discord API gateway error (${status}) pada ${endpoint}. Mencoba ulang dalam ${delay}ms... (${retryCount + 1}/3)`);
         await new Promise(r => setTimeout(r, delay));
-        return this._request(token, method, endpoint, data, retryCount + 1);
+        return this._requestWithHeaders(token, method, endpoint, data, retryCount + 1, isMultipart);
       }
       throw err;
     }
+  }
+
+  /**
+   * Helper request ke Discord API dengan token bot tertentu
+   */
+  async _request(token, method, endpoint, data = null, retryCount = 0) {
+    const res = await this._requestWithHeaders(token, method, endpoint, data, retryCount, false);
+    return res.data;
   }
 
   /**
@@ -568,6 +585,130 @@ class DiscordBotPool {
     }
 
     throw new Error(`Gagal membuat webhook setelah ${maxGlobalRounds} putaran karena batas rate-limit Discord.`);
+  }
+
+  /**
+   * Ambil raw token berdasarkan Bot ID (verifikasi cache jika perlu)
+   */
+  async getTokenById(botId) {
+    if (!botId) return null;
+    for (const t of this.tokens) {
+      let info = this.cache.get(t);
+      if (!info) {
+        try { info = await this.verifyToken(t); } catch { info = null; }
+      }
+      if (info && info.id === String(botId)) return t;
+    }
+    return null;
+  }
+
+  /**
+   * Ambil daftar server (guilds) dari semua bot resmi di pool secara paralel
+   */
+  async getBotGuilds() {
+    const bots = await this.listBots();
+    const validBots = bots.filter(b => b.valid && b.token);
+    const guildMap = new Map();
+
+    await Promise.all(validBots.map(async (b) => {
+      try {
+        const guilds = await this._request(b.token, 'GET', '/users/@me/guilds');
+        if (!Array.isArray(guilds)) return;
+        for (const g of guilds) {
+          if (!guildMap.has(g.id)) {
+            guildMap.set(g.id, {
+              id: g.id,
+              name: g.name,
+              icon: g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=64` : null,
+              bots: [],
+            });
+          }
+          const entry = guildMap.get(g.id);
+          if (!entry.bots.some(x => x.id === b.id)) {
+            entry.bots.push({ id: b.id, username: b.username });
+          }
+        }
+      } catch (err) {
+        logger.warn(`DiscordBotPool: gagal scan guilds untuk bot ${b.username}: ${err.message}`);
+      }
+    }));
+
+    return Array.from(guildMap.values()).sort((a, b) => b.bots.length - a.bots.length || a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Ambil channel dari server menggunakan bot mana saja yang berada di guild tersebut
+   */
+  async getGuildChannelsAcrossBots(guildId, preferredToken = null) {
+    const bots = await this.listBots();
+    const candidates = bots.filter(b => b.valid && b.token).map(b => b.token);
+    if (preferredToken && !candidates.includes(preferredToken)) {
+      candidates.unshift(preferredToken);
+    } else if (preferredToken) {
+      candidates.splice(candidates.indexOf(preferredToken), 1);
+      candidates.unshift(preferredToken);
+    }
+
+    let lastErr = null;
+    for (const token of candidates) {
+      try {
+        const channels = await this._request(token, 'GET', `/guilds/${guildId}/channels`);
+        return Array.isArray(channels) ? channels : [];
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Tidak ada bot resmi yang terhubung ke server tujuan tersebut.');
+  }
+
+  /**
+   * Kirim pesan teks atau file gambar melalui Official Bot Token tertentu (Discord REST v10)
+   */
+  async sendChannelMessage(token, channelId, { content = '', fileBuffer = null, filename = 'image.png', contentType = 'image/png' } = {}) {
+    if (fileBuffer) {
+      const form = new FormData();
+      const payload = {};
+      if (content && String(content).trim()) {
+        payload.content = String(content).trim().substring(0, 2000);
+      }
+      if (Object.keys(payload).length > 0) {
+        form.append('payload_json', JSON.stringify(payload));
+      }
+      form.append('files[0]', fileBuffer, { filename, contentType });
+      return await this._requestWithHeaders(token, 'POST', `/channels/${channelId}/messages`, form, 0, true);
+    }
+
+    const body = { content: String(content || '').substring(0, 2000) };
+    return await this._requestWithHeaders(token, 'POST', `/channels/${channelId}/messages`, body, 0, false);
+  }
+
+  /**
+   * Hapus satu pesan spesifik via Official Bot Token
+   */
+  async deleteChannelMessage(token, channelId, messageId) {
+    try {
+      await this._requestWithHeaders(token, 'DELETE', `/channels/${channelId}/messages/${messageId}`);
+      return { ok: true, alreadyDeleted: false };
+    } catch (err) {
+      const status = err.response?.status;
+      const code = err.response?.data?.code;
+      if (status === 404 || code === 10008) {
+        return { ok: true, alreadyDeleted: true };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Hapus massal 2-100 ID pesan spesifik di 1 channel (<14 hari) dalam 1 HTTP request
+   */
+  async bulkDeleteChannelMessages(token, channelId, messageIds) {
+    if (!Array.isArray(messageIds) || messageIds.length < 2) {
+      throw new Error('Bulk delete requires 2 to 100 message IDs');
+    }
+    return await this._requestWithHeaders(token, 'POST', `/channels/${channelId}/messages/bulk-delete`, {
+      messages: messageIds.slice(0, 100),
+    });
   }
 
   get size() {
