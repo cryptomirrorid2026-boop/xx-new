@@ -1590,6 +1590,10 @@ Atau pesan multi-baris panjang dipisah garis ---"></textarea>
                             <p class="subtitle" style="margin:0;">
                                 Tarik seluruh riwayat pesan dari channel sumber, lalu forward berurutan (dari yang paling lama) ke channel tujuan via Webhook. Tampilan pesan identik seperti aslinya: profil pengirim, quote reply, gambar, dan embed.
                             </p>
+                            <div style="margin-top:8px; padding:8px 12px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25); border-radius:8px; font-size:0.78rem; color:#fbbf24;">
+                                <i class='bx bx-info-circle'></i> <b>Catatan waktu:</b> Discord tidak mengizinkan webhook mengubah jam kirim pesan (selalu tampil "hari ini").
+                                Waktu <b>asli</b> pesan ditampilkan sebagai teks kecil di atas pesan (contoh: <code>🕐 12/4/26, 7:33 PM</code>) agar tetap terbaca kapan info itu dibagikan.
+                            </div>
                         </div>
                     </div>
 
@@ -1649,6 +1653,16 @@ Atau pesan multi-baris panjang dipisah garis ---"></textarea>
                                             <label style="font-size:0.78rem; color:#94a3b8;">Auto-Ping tambahan (opsional, misal: @everyone)</label>
                                             <input type="text" id="history-auto-ping" placeholder="Kosongkan jika tidak perlu"
                                                 style="width:100%; padding:8px 10px; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); border-radius:6px; color:#e2e8f0; box-sizing:border-box;">
+                                        </div>
+                                        <div>
+                                            <label style="font-size:0.78rem; color:#94a3b8;">Tampilan waktu asli pesan</label>
+                                            <select id="history-ts-mode"
+                                                style="width:100%; padding:8px 10px; background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.1); border-radius:6px; color:#e2e8f0;">
+                                                <option value="subtext" selected>Teks kecil di atas pesan (Recommended)</option>
+                                                <option value="username">Di samping nama pengirim</option>
+                                                <option value="both">Keduanya</option>
+                                                <option value="off">Tidak ditampilkan</option>
+                                            </select>
                                         </div>
                                         <label style="display:flex; align-items:center; gap:8px; font-size:0.8rem; color:#cbd5e1; cursor:pointer;">
                                             <input type="checkbox" id="history-strip-invites" checked> Hapus link invite Discord dari pesan

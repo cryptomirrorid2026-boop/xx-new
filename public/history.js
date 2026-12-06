@@ -94,6 +94,7 @@
             const threadId = $('history-thread-id').value.trim();
             const autoPing = $('history-auto-ping').value.trim();
             const stripInvites = $('history-strip-invites').checked;
+            const timestampMode = $('history-ts-mode')?.value || 'subtext';
             const limit = parseInt($('history-limit').value, 10);
             const delayMs = parseInt($('history-delay').value, 10);
 
@@ -111,7 +112,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         sourceChannelId, webhookUrl, threadId, autoPing, stripInvites,
-                        limit, delayMs,
+                        timestampMode, limit, delayMs,
                         targetLabel: label,
                     }),
                 });
@@ -205,7 +206,10 @@
             let sub = `Sumber: ${esc(active.sourceLabel)}`;
             if (active.currentText && active.status === 'running') sub += ` • Terakhir: "${esc(active.currentText)}"`;
             if (active.etaSeconds != null && active.status === 'running') sub += ` • ETA ±${formatDur(active.etaSeconds)}`;
-            $('history-progress-sub').textContent = sub;
+            if (active.lastErrors && active.lastErrors.length > 0) {
+                sub += `\n⚠️ ${active.lastErrors[active.lastErrors.length - 1]}`;
+            }
+            $('history-progress-sub').innerText = sub;
 
             // Tombol
             const running = active.status === 'running';
@@ -247,6 +251,12 @@
         list.innerHTML = jobs.map(j => {
             const s = statusMap[j.status] || statusMap.done;
             const time = new Date(j.createdAt).toLocaleString('id-ID', { hour12: false });
+            const errLine = (j.lastErrors && j.lastErrors.length > 0)
+                ? `<div style="margin-top:4px; color:#f87171; font-size:0.7rem;">⚠️ ${esc(j.lastErrors[j.lastErrors.length - 1])}</div>` : '';
+            const retryBtn = j.canRetry
+                ? `<button type="button" onclick="retryHistoryJob('${j.id}')" style="margin-top:6px; padding:4px 10px; font-size:0.72rem; background:rgba(16,185,129,0.15); color:#34d399; border:1px solid rgba(16,185,129,0.35); border-radius:6px; cursor:pointer;">
+                        <i class='bx bx-refresh'></i> Retry ${j.failed} pesan gagal
+                   </button>` : '';
             return `
                 <div style="padding:10px 12px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07); border-radius:8px; font-size:0.8rem;">
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
@@ -259,9 +269,25 @@
                         <span>✅ ${j.sent} &nbsp; ❌ ${j.failed} &nbsp; ⏭️ ${j.skipped} &nbsp; 📦 ${j.totalToSend || j.totalFetched}</span>
                         <span>${time}</span>
                     </div>
+                    ${errLine}
+                    ${retryBtn}
                 </div>`;
         }).join('');
     }
+
+    // Retry pesan gagal (dipanggil dari tombol di daftar job)
+    window.retryHistoryJob = async function (jobId) {
+        try {
+            const res = await fetch(`/api/history/retry/${jobId}`, { method: 'POST' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Retry gagal');
+            currentJobId = jobId;
+            toast(`Retry ${data.retryCount} pesan gagal dimulai!`, 'success');
+            refreshState();
+        } catch (err) {
+            toast(err.message, 'error');
+        }
+    };
 
     function formatDur(sec) {
         if (sec < 60) return sec + ' detik';

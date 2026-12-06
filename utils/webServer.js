@@ -1414,6 +1414,16 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     }
   });
 
+  app.post('/api/history/retry/:id', async (req, res) => {
+    try {
+      const result = await historyForwardManager.retryFailed(req.params.id);
+      pushEvent('info', `🔁 Retry <b>${result.retryCount}</b> pesan gagal (job <b>${req.params.id}</b>)`);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   // ── Restart ──────────────────────────────────────────────────
   app.post('/api/restart', (_, res) => {
     res.json({ success: true });
