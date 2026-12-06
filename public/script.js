@@ -199,6 +199,7 @@ navLinks.forEach(link => {
         if (target === 'antispam') loadAntiSpam();
         if (target === 'promo') loadPromo();
         if (target === 'blaster' && typeof window.loadBlaster === 'function') window.loadBlaster();
+        if (target === 'history' && typeof window.loadHistory === 'function') window.loadHistory();
         if (target === 'activity') { document.getElementById('activity-badge').style.display = 'none'; }
     });
 });

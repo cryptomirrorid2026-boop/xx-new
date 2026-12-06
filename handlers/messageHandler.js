@@ -1158,4 +1158,5 @@ module.exports = {
   formatReplyQuote,
   stripDiscordInvites,
   translateDcToDcMentions,
+  getTargetChannelId,
 };

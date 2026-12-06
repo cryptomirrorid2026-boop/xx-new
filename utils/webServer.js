@@ -27,6 +27,7 @@ const discordBotPool    = require('./discordBotPool');
 const autoLinkManager   = require('./autoLinkManager');
 const promoManager      = require('./promoManager');
 const botBlasterManager = require('./botBlasterManager');
+const historyForwardManager = require('./historyForwardManager');
 
 // ─── Multer: Watermark upload ─────────────────────────────────
 const storage = multer.diskStorage({
@@ -114,6 +115,7 @@ function pushEvent(type, message) {
 autoLinkManager.setPushEventFn(pushEvent);
 promoManager.setPushEventFn(pushEvent);
 botBlasterManager.setPushEventFn(pushEvent);
+historyForwardManager.setPushEventFn(pushEvent);
 
 // ─── Main ────────────────────────────────────────────────────
 const FORBIDDEN_PORTS = [5005, 3000, 5000, 3333, 5080, 8080];
@@ -1354,6 +1356,58 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   app.post('/api/blaster/delete', async (req, res) => {
     try {
       const result = await botBlasterManager.deleteSentMessages({ batchId: req.body?.batchId || null });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ── History Forward (Forward Massal Pesan Lama) ───────────────
+  app.post('/api/history/scan', async (req, res) => {
+    try {
+      const { channelId } = req.body || {};
+      if (!channelId) return res.status(400).json({ error: 'channelId wajib diisi' });
+      const info = await historyForwardManager.scanChannel(channelId);
+      res.json({ success: true, ...info });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/history/state', (_, res) => {
+    res.json(historyForwardManager.getState());
+  });
+
+  app.post('/api/history/start', async (req, res) => {
+    try {
+      const result = await historyForwardManager.startJob(req.body || {});
+      pushEvent('info', `🚀 History forward dimulai untuk channel <b>${req.body?.sourceChannelId}</b>`);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/history/pause/:id', (req, res) => {
+    try {
+      res.json(historyForwardManager.pauseJob(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/history/resume/:id', (req, res) => {
+    try {
+      res.json(historyForwardManager.resumeJob(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/history/stop/:id', (req, res) => {
+    try {
+      const result = historyForwardManager.stopJob(req.params.id);
+      pushEvent('warning', `⏹️ Permintaan stop history forward <b>${req.params.id}</b>`);
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err.message });
