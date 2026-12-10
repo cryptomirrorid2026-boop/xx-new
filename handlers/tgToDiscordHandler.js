@@ -21,23 +21,42 @@
 
 'use strict';
 
-const { TelegramClient }   = require('telegram');
-const { NewMessage }       = require('telegram/events');
+const { TelegramClient, utils: tgUtils } = require('telegram');
+const { NewMessage, Raw } = require('telegram/events');
 const { EditedMessage }    = require('telegram/events/EditedMessage');
 const { DeletedMessage }   = require('telegram/events/DeletedMessage');
 const { StringSession }    = require('telegram/sessions');
 const { Api }              = require('telegram');
+const { UpdateConnectionState } = require('telegram/network');
 const axios                = require('axios');
 const FormData             = require('form-data');
 const path                 = require('path');
 const fs                   = require('fs');
 
-const logger        = require('../utils/logger');
-const stats         = require('../utils/stats');
-const tg2dcStore    = require('../utils/tgToDiscordStore');
-const tg2dcMsgStore = require('../utils/tgToDiscordMessageStore');
-const mutedChannels = require('../utils/mutedChannels');
-const mappingStore  = require('../utils/mappingStore');
+const logger            = require('../utils/logger');
+const stats             = require('../utils/stats');
+const tg2dcStore        = require('../utils/tgToDiscordStore');
+const tg2dcMsgStore     = require('../utils/tgToDiscordMessageStore');
+const mutedChannels     = require('../utils/mutedChannels');
+const mappingStore      = require('../utils/mappingStore');
+const tgUserbotRegistry = require('../utils/tgUserbotRegistry');
+
+let _pushEventFn = null;
+
+function setPushEventFn(fn) {
+  _pushEventFn = typeof fn === 'function' ? fn : null;
+}
+
+function _emitEvent(type, message) {
+  if (_pushEventFn) {
+    try { _pushEventFn(type, message); } catch (_) {}
+  }
+}
+
+function _emitStatusUpdate() {
+  const rawSessions = process.env.TG_USER_SESSIONS || process.env.TG_USER_SESSION || '';
+  _emitEvent('tg_userbot_status_updated', tgUserbotRegistry.getSummary(rawSessions));
+}
 
 // ─── Cache avatar (chatId → Buffer base64 PNG) ──────────────────────────────
 // Menghindari re-download avatar setiap pesan
@@ -407,10 +426,14 @@ function getChatId(message) {
   const peer = message.peerId;
   if (!peer) return null;
 
-  if (peer.className === 'PeerChannel') return String(-100 * 1e9 - Number(peer.channelId)).split('.')[0];
-  if (peer.className === 'PeerChat')    return String(-Number(peer.chatId));
-  if (peer.className === 'PeerUser')    return String(peer.userId);
-  return null;
+  try {
+    return String(tgUtils.getPeerId(peer));
+  } catch {
+    if (peer.className === 'PeerChannel') return `-100${peer.channelId}`;
+    if (peer.className === 'PeerChat')    return `-${peer.chatId}`;
+    if (peer.className === 'PeerUser')    return String(peer.userId);
+    return null;
+  }
 }
 
 // Alternatif: ambil dari chatId property GramJS (lebih andal)
@@ -422,6 +445,14 @@ function resolveChatId(message) {
   return getChatId(message);
 }
 
+// ─── Ambil Topic / Thread ID dari pesan Forum Telegram ────────────────────────
+function getTgThreadId(message) {
+  const r = message?.replyTo;
+  if (!r || !r.forumTopic) return null;
+  const id = r.replyToTopId || r.replyToMsgId;
+  return id ? String(id) : null;
+}
+
 // ─── Proses & Forward Pesan Baru ─────────────────────────────────────────────
 async function processNewMessage(event, client, config) {
   const message = event.message;
@@ -430,8 +461,10 @@ async function processNewMessage(event, client, config) {
   const chatId = resolveChatId(message);
   if (!chatId) return;
 
-  // Cek mapping TG→DC
-  const target = tg2dcStore.findByTgChat(chatId);
+  const tgThreadId = getTgThreadId(message);
+
+  // Cek mapping TG→DC (cocokkan chatId + tgThreadId jika ada)
+  const target = tg2dcStore.findByTgChat(chatId, tgThreadId);
   if (!target) return;
 
   const msgId = String(message.id);
@@ -586,9 +619,12 @@ async function processNewMessage(event, client, config) {
       tg2dcMsgStore.set(chatId, msgId, dcWebhookUrl, dcMsgId);
       stats.recordForward(chatId);
       logger.success(`TG→DC: ✅ OK → DC msg ${dcMsgId} [${channelName}]`);
+      _emitEvent('success', `TG→DC: <b>${senderName}</b> → <b>${channelName}</b> ✅`);
     }
   } catch (err) {
+    tg2dcMsgStore.delete(chatId, msgId);
     logger.error(`TG→DC: ❌ Gagal forward dari chat ${chatId}`, err.message?.substring(0, 120));
+    _emitEvent('error', `TG→DC gagal forward [${channelName}]: ${err.message?.substring(0, 120)}`);
     stats.recordFailed();
   }
 }
@@ -634,8 +670,12 @@ async function processDeletedMessage(event, config) {
 
   // Resolve chatId dari peer
   let chatId = null;
-  if (chatPeer.channelId) chatId = String(-100 * 1e9 - Number(chatPeer.channelId)).split('.')[0];
-  else if (chatPeer.chatId) chatId = String(-Number(chatPeer.chatId));
+  try {
+    chatId = String(tgUtils.getPeerId(chatPeer));
+  } catch {
+    if (chatPeer.channelId) chatId = `-100${chatPeer.channelId}`;
+    else if (chatPeer.chatId) chatId = `-${chatPeer.chatId}`;
+  }
 
   if (!chatId) return;
 
@@ -667,8 +707,18 @@ async function _createUserbot(sessionString, accountNum, config) {
   if (!apiId || !apiHash) {
     logger.error('TG→DC: TG_API_ID dan TG_API_HASH belum diset di .env!');
     logger.error('TG→DC: Dapatkan di https://my.telegram.org → App credentials');
+    tgUserbotRegistry.setConfigState({ enabled: true, hasApiCreds: false, configError: 'TG_API_ID atau TG_API_HASH belum diset di .env' });
+    tgUserbotRegistry.setStatus(accountNum, 'not_configured', {
+      session: sessionString,
+      error: 'TG_API_ID atau TG_API_HASH belum diset',
+    });
+    _emitEvent('error', 'TG→DC: TG_API_ID dan TG_API_HASH belum diset di .env!');
+    _emitStatusUpdate();
     return null;
   }
+
+  tgUserbotRegistry.setStatus(accountNum, 'connecting', { session: sessionString });
+  _emitStatusUpdate();
 
   const session = new StringSession(sessionString.trim());
 
@@ -686,18 +736,67 @@ async function _createUserbot(sessionString, accountNum, config) {
 
     const me = await client.getMe();
     const name = [me.firstName, me.lastName].filter(Boolean).join(' ') || me.username || 'Unknown';
-    logger.success(`TG→DC: ✅ Akun Telegram #${accountNum} online: ${name} (@${me.username || me.id})`);
+    const username = me.username || '';
+    const userId = String(me.id || '');
+    logger.success(`TG→DC: ✅ Akun Telegram #${accountNum} online: ${name} (@${username || userId})`);
+    tgUserbotRegistry.setStatus(accountNum, 'online', {
+      name,
+      username,
+      userId,
+      session: sessionString,
+      client,
+    });
+    _emitEvent('success', `TG→DC: ✅ Akun Telegram #${accountNum} terhubung: <b>${name}</b> (@${username || userId})`);
+    _emitStatusUpdate();
 
     return client;
   } catch (err) {
-    logger.error(`TG→DC: ❌ Akun Telegram #${accountNum} gagal login`, err.message?.substring(0, 100));
+    const errMsg = err?.message || String(err);
+    logger.error(`TG→DC: ❌ Akun Telegram #${accountNum} gagal login`, errMsg.substring(0, 100));
     logger.error('TG→DC: Pastikan TG_USER_SESSION sudah benar. Jalankan: node generate-tg-session.js');
+    tgUserbotRegistry.setStatus(accountNum, 'error', {
+      session: sessionString,
+      error: errMsg,
+    });
+    _emitEvent('error', `TG→DC: ❌ Akun Telegram #${accountNum} gagal login: ${errMsg.substring(0, 120)}`);
+    _emitStatusUpdate();
+    try { await client.disconnect(); } catch {}
     return null;
   }
 }
 
 // ─── Register event handlers ke satu client ──────────────────────────────────
-function _registerClientEvents(client, accountNum, config) {
+function _registerClientEvents(client, accountNum, config, sessionString = '') {
+  // ── Monitor runtime errors (AUTH_KEY_DUPLICATED, SESSION_REVOKED, dll) ──
+  client.onError = async (err) => {
+    const errMsg = err?.message || String(err);
+    logger.warn(`TG→DC: Client #${accountNum} error`, errMsg.substring(0, 100));
+    if (/AUTH_KEY|SESSION_REVOKED|USER_DEACTIVATED|CONNECTION/i.test(errMsg)) {
+      tgUserbotRegistry.setStatus(accountNum, 'error', {
+        session: sessionString,
+        error: errMsg,
+      });
+      _emitEvent('error', `TG→DC: Akun #${accountNum} error: ${errMsg.substring(0, 120)}`);
+      _emitStatusUpdate();
+    }
+  };
+
+  // ── Monitor perubahan status koneksi socket Telegram ──
+  client.addEventHandler((update) => {
+    if (update instanceof UpdateConnectionState) {
+      if (update.state === UpdateConnectionState.connected) {
+        tgUserbotRegistry.setStatus(accountNum, 'online', { session: sessionString, client });
+        _emitStatusUpdate();
+      } else if (update.state === UpdateConnectionState.disconnected || update.state === UpdateConnectionState.broken) {
+        tgUserbotRegistry.setStatus(accountNum, 'error', {
+          session: sessionString,
+          error: 'Koneksi ke Telegram terputus (disconnected)',
+        });
+        _emitStatusUpdate();
+      }
+    }
+  }, new Raw({}));
+
   // ── Pesan Baru ──
   client.addEventHandler(async (event) => {
     try {
@@ -740,14 +839,24 @@ function getAvatarDir() {
  */
 async function registerTgToDiscordHandlers(discordClient, config) {
   _discordClient = discordClient;
+  const apiId   = parseInt(process.env.TG_API_ID || '0');
+  const apiHash = process.env.TG_API_HASH || '';
   // Parse session strings dari env
   const rawSessions = process.env.TG_USER_SESSIONS || process.env.TG_USER_SESSION || '';
   const sessions = rawSessions.split(',').map(s => s.trim()).filter(Boolean);
+
+  tgUserbotRegistry.clearAccounts();
+  tgUserbotRegistry.setConfigState({
+    enabled: config?.enabled !== false,
+    hasApiCreds: Boolean(apiId && apiHash),
+  });
 
   if (sessions.length === 0) {
     logger.warn('TG→DC: Tidak ada TG_USER_SESSIONS di .env!');
     logger.warn('TG→DC: Buat session dengan: node generate-tg-session.js');
     logger.warn('TG→DC: TG→DC handler TIDAK aktif.');
+    _emitEvent('warning', 'TG→DC: Tidak ada TG_USER_SESSIONS di .env — akun Telegram belum terhubung.');
+    _emitStatusUpdate();
     return;
   }
 
@@ -763,11 +872,13 @@ async function registerTgToDiscordHandlers(discordClient, config) {
     if (!client) continue;
 
     _userbots.push(client);
-    _registerClientEvents(client, i + 1, config);
+    _registerClientEvents(client, i + 1, config, sessions[i]);
   }
 
   if (_userbots.length === 0) {
     logger.error('TG→DC: Tidak ada userbot yang berhasil login. TG→DC tidak aktif.');
+    _emitEvent('error', 'TG→DC: Tidak ada userbot yang berhasil login — cek status di menu Bots & Tokens.');
+    _emitStatusUpdate();
     return;
   }
 
@@ -793,4 +904,5 @@ module.exports = {
   disconnectAll,
   getAvatarDir,
   getActiveUserbot,
+  setPushEventFn,
 };

@@ -381,7 +381,13 @@
                 <!-- TG→DC CHANNELS SECTION -->
                 <div id="section-tg2dc" class="section">
                     <div class="section-header">
-                        <h2>Telegram to Discord Mappings</h2>
+                        <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                            <h2>Telegram to Discord Mappings</h2>
+                            <span id="tg2dc-userbot-pill" class="tg-userbot-pill status-warning" title="Klik untuk cek / atur Telegram Userbot di Bots & Tokens" style="cursor:pointer;">
+                                <span class="tg-status-dot"></span>
+                                <span id="tg2dc-userbot-pill-text">Memeriksa akun TG...</span>
+                            </span>
+                        </div>
                         <button class="btn-primary" id="btn-add-tg2dc"><i class='bx bx-plus'></i> Add TG→DC Mapping</button>
                     </div>
                     
@@ -438,10 +444,20 @@
 
                         <!-- Telegram Userbot (TG->DC) -->
                         <div class="glass-card span-full">
-                            <div class="card-header">
+                            <div class="card-header" style="gap:10px; flex-wrap:wrap;">
                                 <h3><i class='bx bx-user-circle'></i> Telegram Userbot (For TG→DC Mirror)</h3>
+                                <div style="display:flex; align-items:center; gap:8px; margin-left:auto;">
+                                    <span id="tg-userbot-header-badge" class="tg-userbot-pill status-warning">
+                                        <span class="tg-status-dot"></span>
+                                        <span id="tg-userbot-header-text">Memeriksa status...</span>
+                                    </span>
+                                    <button type="button" class="btn-icon" id="btn-refresh-tg-userbot" title="Refresh Status Koneksi Userbot">
+                                        <i class='bx bx-refresh'></i>
+                                    </button>
+                                </div>
                             </div>
                             <p class="subtitle">Untuk menjalankan fitur TG→DC, bot harus masuk sebagai User (menggunakan GramJS session). Dapatkan API credentials di <a href="https://my.telegram.org" target="_blank" style="color:var(--primary-color)">my.telegram.org</a>. Generate session dengan menjalankan <code>node generate-tg-session.js</code> di terminal.</p>
+                            <div id="tg-userbot-status-box" class="tg-userbot-status-box"></div>
                             <div class="form-grid">
                                 <div class="form-group">
                                     <label>TG_API_ID</label>

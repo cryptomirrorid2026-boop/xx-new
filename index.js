@@ -37,6 +37,7 @@ const { registerHandlers }  = require('./handlers/messageHandler');
 const { registerTelegramCommands } = require('./handlers/telegramCommands');
 const tg2dcStore            = require('./utils/tgToDiscordStore');
 const tg2dcMsgStore         = require('./utils/tgToDiscordMessageStore');
+const tgUserbotRegistry     = require('./utils/tgUserbotRegistry');
 const { registerTgToDiscordHandlers } = require('./handlers/tgToDiscordHandler');
 const memoryGuard           = require('./utils/memoryGuard');
 const autoLinkManager       = require('./utils/autoLinkManager');
@@ -353,8 +354,19 @@ discordTokens.forEach((token, idx) => {
       const hasSessions = !!(process.env.TG_USER_SESSIONS || process.env.TG_USER_SESSION);
       const hasApiCreds = !!(process.env.TG_API_ID && process.env.TG_API_HASH);
 
+      tgUserbotRegistry.setConfigState({
+        enabled: true,
+        hasApiCreds,
+        configError: (!hasSessions || !hasApiCreds)
+          ? 'TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset'
+          : null,
+      });
+
       if (!hasSessions || !hasApiCreds) {
         logger.warn('TG→DC: Tidak aktif — TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
+        if (typeof pushEvent === 'function') {
+          pushEvent('warning', 'TG→DC tidak aktif: TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
+        }
       } else {
         logger.info(`TG→DC: ${tg2dcStore.size} mapping ditemukan, memulai userbot...`);
         registerTgToDiscordHandlers(client, tg2dcConfig).catch(err => {
@@ -363,6 +375,7 @@ discordTokens.forEach((token, idx) => {
       }
     } else if (!tg2dcInitialized && !tg2dcConfig.enabled && accountNum === 1) {
       tg2dcInitialized = true;
+      tgUserbotRegistry.setConfigState({ enabled: false, hasApiCreds: !!(process.env.TG_API_ID && process.env.TG_API_HASH) });
       logger.info('TG→DC: Dinonaktifkan (TG_TO_DC_ENABLED=false di .env)');
     }
   });

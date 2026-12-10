@@ -88,10 +88,6 @@ class TgToDiscordStore {
         ? `${ch.tgChatId}:${ch.tgThreadId}`
         : String(ch.tgChatId);
       this._map.set(key, ch);
-      // Selalu juga daftarkan key tanpa thread agar catch-all berhasil
-      if (ch.tgThreadId && !this._map.has(String(ch.tgChatId))) {
-        this._map.set(String(ch.tgChatId), ch);
-      }
     }
   }
 
@@ -99,20 +95,24 @@ class TgToDiscordStore {
 
   /**
    * Cari config berdasarkan TG Chat ID dan Thread ID (opsional).
-   * Prioritas: exact match (chatId+threadId) → catch-all (chatId saja)
+   * Prioritas: exact match (chatId+threadId) → catch-all (chatId tanpa thread)
    */
   findByTgChat(tgChatId, tgThreadId = null) {
     const chatStr = String(tgChatId);
     if (tgThreadId) {
       const exact = this._map?.get(`${chatStr}:${String(tgThreadId)}`);
       if (exact) return exact;
+    } else {
+      // Pesan di topic General (tanpa replyTo) dapat cocok jika mapping diisi thread "1"
+      const general = this._map?.get(`${chatStr}:1`);
+      if (general) return general;
     }
     return this._map?.get(chatStr) || null;
   }
 
   /** Cek apakah tgChatId ada dalam mapping */
   hasChat(tgChatId) {
-    return !!this.findByTgChat(tgChatId);
+    return this.channels.some(c => c.tgChatId === String(tgChatId) && !!c.dcWebhookUrl);
   }
 
   // ─── Publik: CRUD ─────────────────────────────────────────────────────────────

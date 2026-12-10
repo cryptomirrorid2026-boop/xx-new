@@ -10,6 +10,7 @@ const path = require('path');
 const logger = require('./logger');
 const tgManager = require('./telegramManager');
 const discordRegistry = require('./discordRegistry');
+const tgUserbotRegistry = require('./tgUserbotRegistry');
 
 const ENV_PATH = path.join(__dirname, '..', '.env');
 
@@ -120,6 +121,12 @@ class EnvManager {
       }
     }
     
+    const rawTgSessions = env.TG_USER_SESSIONS || env.TG_USER_SESSION || '';
+    tgUserbotRegistry.setConfigState({
+      enabled: (env.TG_TO_DC_ENABLED ?? process.env.TG_TO_DC_ENABLED) !== 'false',
+      hasApiCreds: Boolean((env.TG_API_ID || process.env.TG_API_ID) && (env.TG_API_HASH || process.env.TG_API_HASH)),
+    });
+
     return {
       discordTokens,
       telegramBots,
@@ -140,7 +147,8 @@ class EnvManager {
       forwardReactions: env.FORWARD_REACTIONS !== 'false', // Default true
       tgApiId: env.TG_API_ID || '',
       tgApiHash: env.TG_API_HASH || '',
-      tgUserSession: env.TG_USER_SESSIONS || env.TG_USER_SESSION || '',
+      tgUserSession: rawTgSessions,
+      tgUserbot: tgUserbotRegistry.getSummary(rawTgSessions),
       dcReplyQuote: env.DC_TO_DC_REPLY_QUOTE !== 'false',
       dcStripInvites: env.DC_TO_DC_STRIP_INVITES !== 'false',
       dcOnlyWithMedia: env.DC_TO_DC_ONLY_WITH_MEDIA === 'true',

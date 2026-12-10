@@ -377,6 +377,7 @@ async function loadStats() {
         document.getElementById('stat-stored').textContent = d.bot.storedMessages;
         document.getElementById('status-text').textContent = 'Server Online';
         document.querySelector('.pulse-indicator').style.backgroundColor = 'var(--success-color)';
+        if (d.bot && d.bot.tgUserbot) renderTgUserbotStatus(d.bot.tgUserbot);
         updateRatioChart(d.stats.forwarded, d.stats.failed);
     } catch {
         document.getElementById('status-text').textContent = 'Offline';
@@ -1704,6 +1705,8 @@ async function loadConfig() {
         document.getElementById('config-tgApiId').value = d.tgApiId || '';
         document.getElementById('config-tgApiHash').value = d.tgApiHash || '';
         document.getElementById('config-tgUserSession').value = d.tgUserSession || '';
+        if (d.tgUserbot) renderTgUserbotStatus(d.tgUserbot);
+        else refreshTgUserbotStatus();
 
         // DC to DC Global Settings
         document.getElementById('config-dcReplyQuote').checked = d.dcReplyQuote !== false;
@@ -1811,7 +1814,10 @@ document.getElementById('btn-save-config').addEventListener('click', async () =>
     };
     try {
         const r = await fetch(`${API}/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        if (r.ok) showToast('Config saved! Restart bot to apply.');
+        if (r.ok) {
+            showToast('Config saved! Restart bot to apply.');
+            refreshTgUserbotStatus();
+        }
         else showToast('Save failed', 'error');
     } catch { showToast('Connection error', 'error'); }
 });
@@ -2049,7 +2055,7 @@ let sseConnected = false;
 const iconMap = { success: { cls: 'success', icon: 'bx-check-circle' }, error: { cls: 'error', icon: 'bx-error-circle' }, media: { cls: 'media', icon: 'bx-image' }, info: { cls: 'info', icon: 'bx-info-circle' }, warning: { cls: 'warning', icon: 'bx-error' } };
 
 function addLogEntry(evt) {
-    if (!evt || !evt.message) return;
+    if (!evt || typeof evt.message !== 'string' || !evt.message) return;
     const type = evt.type || 'info';
     const ic = iconMap[type] || iconMap.info;
     const ts = evt.time || new Date().toLocaleTimeString('id-ID', { hour12: false });
@@ -2087,6 +2093,11 @@ function connectSSE() {
         es.onmessage = e => {
             try {
                 const ev = JSON.parse(e.data);
+                if (ev.type === 'tg_userbot_status_updated') {
+                    renderTgUserbotStatus(ev.message);
+                    window.dispatchEvent(new CustomEvent('nexus-sse', { detail: ev }));
+                    return;
+                }
                 addLogEntry(ev);
                 window.dispatchEvent(new CustomEvent('nexus-sse', { detail: ev }));
                 if (ev.type === 'channel_health_updated' || ev.type === 'channels_updated') {
@@ -2104,7 +2115,13 @@ function connectPolling() {
     setInterval(async () => {
         try {
             const d = await fetch(`${API}/events/poll?since=${lastTs}`).then(r => r.json());
-            if (d.events) { d.events.forEach(ev => addLogEntry(ev)); if (d.events.length) lastTs = Date.now(); }
+            if (d.events) {
+                d.events.forEach(ev => {
+                    if (ev.type === 'tg_userbot_status_updated') renderTgUserbotStatus(ev.message);
+                    else addLogEntry(ev);
+                });
+                if (d.events.length) lastTs = Date.now();
+            }
         } catch {}
     }, 3000);
 }
@@ -3475,12 +3492,97 @@ function escHtml(str) {
 }
 
 // ─── Init ─────────────────────────────────────────────────────
+// ─── TG USERBOT STATUS (GREEN / RED) ─────────────────────────
+function renderTgUserbotStatus(summary) {
+    if (!summary) return;
+    const status = summary.status || 'error';
+    const pillClass = status === 'online'
+        ? 'status-online'
+        : ((status === 'connecting' || status === 'partial') ? 'status-warning' : 'status-error');
+
+    const headerBadge = document.getElementById('tg-userbot-header-badge');
+    const headerText = document.getElementById('tg-userbot-header-text');
+    if (headerBadge && headerText) {
+        headerBadge.className = `tg-userbot-pill ${pillClass}`;
+        headerText.textContent = summary.label || (status === 'online' ? 'Terhubung' : 'Tidak Terhubung');
+    }
+
+    const tg2dcPill = document.getElementById('tg2dc-userbot-pill');
+    const tg2dcPillText = document.getElementById('tg2dc-userbot-pill-text');
+    if (tg2dcPill && tg2dcPillText) {
+        tg2dcPill.className = `tg-userbot-pill ${pillClass}`;
+        tg2dcPillText.textContent = status === 'online'
+            ? `Akun TG ${summary.label}`
+            : `Akun TG: ${summary.label || 'Tidak Terhubung'}`;
+    }
+
+    const box = document.getElementById('tg-userbot-status-box');
+    if (!box) return;
+
+    const accounts = Array.isArray(summary.accounts) ? summary.accounts : [];
+    let html = '';
+
+    accounts.forEach(acc => {
+        const isOk = acc.status === 'online';
+        const isConn = acc.status === 'connecting';
+        const rowCls = isOk ? 'is-online' : (isConn ? 'is-warning' : 'is-error');
+        const badgeCls = isOk ? '' : (isConn ? 'badge-warning' : 'badge-danger');
+        const iconCls = isOk ? 'bx-check-circle' : (isConn ? 'bx-loader-alt bx-spin' : 'bx-x-circle');
+
+        const handle = acc.username ? `@${acc.username}` : (acc.userId ? `ID:${acc.userId}` : '');
+        const accountLabel = isOk
+            ? `${acc.name || 'Terhubung'}${handle ? ` (${handle})` : ''}`
+            : (isConn ? 'Menghubungkan...' : (acc.error || 'Tidak Terhubung'));
+
+        const sessionMeta = acc.sessionPreview ? ` • <code>${escapeHtml(acc.sessionPreview)}</code>` : '';
+        html += `
+            <div class="tg-userbot-account-row ${rowCls}">
+                <div>
+                    <strong>Akun Telegram #${acc.index}</strong>${sessionMeta}
+                </div>
+                <span class="account-name-badge ${badgeCls}" title="${escapeHtml(accountLabel)}" style="max-width:none;">
+                    <i class='bx ${iconCls}'></i> ${escapeHtml(accountLabel)}
+                </span>
+            </div>`;
+    });
+
+    const hasProblem = accounts.some(a => a.status !== 'online' && a.status !== 'connecting');
+    if (hasProblem) {
+        const isDup = accounts.some(a => /AUTH_KEY_DUPLICATED/i.test(a.rawError || a.error || ''));
+        const hintMsg = isDup
+            ? '⚠️ <b>Terdeteksi AUTH_KEY_DUPLICATED:</b> Session Telegram ini bentrok / sudah mati. Jalankan ulang <code>node generate-tg-session.js</code>, pastikan session hanya dijalankan di 1 mesin (jangan jalankan bersamaan di PC lokal dan VPS), simpan ke <b>TG_USER_SESSIONS</b>, lalu klik <b>Restart Bot</b>.'
+            : '⚠️ <b>Akun Telegram Userbot belum terhubung:</b> Pastikan <code>TG_API_ID</code>, <code>TG_API_HASH</code>, dan <code>TG_USER_SESSIONS</code> valid, akun tersebut sudah join ke grup Telegram sumber, lalu klik <b>Save Configuration</b> &amp; <b>Restart Bot</b>.';
+        html += `<div class="tg-userbot-hint">${hintMsg}</div>`;
+    }
+
+    box.innerHTML = html;
+}
+
+async function refreshTgUserbotStatus(showToastMsg = false) {
+    try {
+        const summary = await fetch(`${API}/tg2dc/status`).then(r => r.json());
+        renderTgUserbotStatus(summary);
+        if (showToastMsg) {
+            showToast(summary.connected ? 'Telegram Userbot terhubung!' : (summary.label || 'Telegram Userbot belum terhubung'), summary.connected ? 'success' : 'error');
+        }
+    } catch {
+        if (showToastMsg) showToast('Gagal mengecek status Telegram Userbot', 'error');
+    }
+}
+
+document.getElementById('btn-refresh-tg-userbot')?.addEventListener('click', () => refreshTgUserbotStatus(true));
+document.getElementById('tg2dc-userbot-pill')?.addEventListener('click', () => document.getElementById('nav-bots-tokens')?.click());
+
 // ─── TG→DC CHANNELS ───────────────────────────────────────────
-let currentEditingTg2dcId = null;
+let currentEditingTg2dcIdx = null;
 
 async function loadTg2dcChannels() {
     try {
-        const channels = await fetch(`${API}/tg2dc`).then(r => r.json());
+        const [channels, tgStatus] = await Promise.all([
+            fetch(`${API}/tg2dc`).then(r => r.json()),
+            fetch(`${API}/tg2dc/status`).then(r => r.json()).catch(() => null),
+        ]);
+        if (tgStatus) renderTgUserbotStatus(tgStatus);
         const tbody = document.getElementById('tg2dc-table-body');
         if (!tbody) return; // Prevent error if elements not ready
         tbody.innerHTML = '';
@@ -3488,23 +3590,26 @@ async function loadTg2dcChannels() {
             tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-secondary);padding:32px">No TG→DC mappings yet.</td></tr>`;
             return;
         }
-        channels.forEach(ch => {
+        channels.forEach((ch, idx) => {
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><strong>${ch.name}</strong></td>
+                <td><strong>${escapeHtml(ch.name)}</strong></td>
                 <td style="font-family:monospace;font-size:.82rem">
-                    ${ch.tgChatId} 
-                    ${ch.tgThreadId ? `<span class="tag" style="margin-left:5px">Topic: ${ch.tgThreadId}</span>` : ''}
+                    ${escapeHtml(ch.tgChatId)} 
+                    ${ch.tgThreadId ? `<span class="tag" style="margin-left:5px">Topic: ${escapeHtml(ch.tgThreadId)}</span>` : ''}
                 </td>
-                <td style="font-family:monospace;font-size:.8rem;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${ch.dcWebhookUrl}">
+                <td style="font-family:monospace;font-size:.8rem;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(ch.dcWebhookUrl)}">
                     ${ch.dcWebhookUrl ? '✅ Configured' : '❌ Missing'}
                 </td>
                 <td>
                     <div class="action-btns">
-                        <button class="btn-edit-tg2dc" data-id="${ch.id}" data-name="${ch.name}" data-tg="${ch.tgChatId}" data-thread="${ch.tgThreadId || ''}" data-dcwebhook="${ch.dcWebhookUrl || ''}" title="Edit Mapping" style="background: rgba(59,130,246,0.1); color: var(--primary-color); padding: 5px 12px; border: 1px solid rgba(59,130,246,0.2); border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 5px; font-size: 0.8rem;">
+                        <button class="btn-secondary btn-test-tg2dc" data-idx="${idx}" data-name="${escapeHtml(ch.name)}" title="Test Webhook Discord" style="padding: 5px 10px; font-size: 0.8rem;">
+                            <i class='bx bx-send'></i> Test
+                        </button>
+                        <button class="btn-edit-tg2dc" data-idx="${idx}" data-name="${escapeHtml(ch.name)}" data-tg="${escapeHtml(ch.tgChatId)}" data-thread="${escapeHtml(ch.tgThreadId || '')}" data-dcwebhook="${escapeHtml(ch.dcWebhookUrl || '')}" title="Edit Mapping" style="background: rgba(59,130,246,0.1); color: var(--primary-color); padding: 5px 12px; border: 1px solid rgba(59,130,246,0.2); border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 5px; font-size: 0.8rem;">
                             <i class='bx bx-edit'></i> Edit
                         </button>
-                        <button class="btn-danger btn-delete-tg2dc" data-id="${ch.id}" data-name="${ch.name}" title="Delete">
+                        <button class="btn-danger btn-delete-tg2dc" data-idx="${idx}" data-name="${escapeHtml(ch.name)}" title="Delete">
                             <i class='bx bx-trash'></i>
                         </button>
                     </div>
@@ -3512,9 +3617,20 @@ async function loadTg2dcChannels() {
             tbody.appendChild(tr);
         });
 
+        document.querySelectorAll('.btn-test-tg2dc').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                try {
+                    const r = await fetch(`${API}/tg2dc/${btn.dataset.idx}/test`, { method: 'POST' });
+                    const d = await r.json().catch(() => ({}));
+                    if (r.ok) showToast(`Test webhook OK → ${btn.dataset.name}`, 'success');
+                    else showToast(d.error || 'Webhook test failed', 'error');
+                } catch { showToast('Connection error', 'error'); }
+            });
+        });
+
         document.querySelectorAll('.btn-edit-tg2dc').forEach(btn => {
             btn.addEventListener('click', () => {
-                currentEditingTg2dcId = btn.dataset.id;
+                currentEditingTg2dcIdx = Number(btn.dataset.idx);
                 document.getElementById('modal-tg2dc-title').textContent = 'Edit TG→DC Mapping';
                 document.getElementById('tg2dc-name').value = btn.dataset.name;
                 document.getElementById('tg2dc-tgChatId').value = btn.dataset.tg;
@@ -3528,7 +3644,7 @@ async function loadTg2dcChannels() {
             btn.addEventListener('click', () => {
                 confirmDelete(btn.dataset.name, async () => {
                     try {
-                        const r = await fetch(`${API}/tg2dc/${btn.dataset.id}`, { method: 'DELETE' });
+                        const r = await fetch(`${API}/tg2dc/${btn.dataset.idx}`, { method: 'DELETE' });
                         if (r.ok) { showToast('TG→DC Mapping deleted'); loadTg2dcChannels(); }
                         else showToast('Failed to delete', 'error');
                     } catch { showToast('Connection error', 'error'); }
@@ -3539,7 +3655,7 @@ async function loadTg2dcChannels() {
 }
 
 document.getElementById('btn-add-tg2dc')?.addEventListener('click', () => { 
-    currentEditingTg2dcId = null;
+    currentEditingTg2dcIdx = null;
     document.getElementById('modal-tg2dc-title').textContent = 'Add TG→DC Mapping';
     document.getElementById('form-tg2dc').reset(); 
     openModal('modal-tg2dc'); 
@@ -3557,8 +3673,8 @@ document.getElementById('form-tg2dc')?.addEventListener('submit', async e => {
         let url = `${API}/tg2dc`;
         let method = 'POST';
         
-        if (currentEditingTg2dcId) {
-            url = `${API}/tg2dc/${currentEditingTg2dcId}`;
+        if (currentEditingTg2dcIdx !== null && !Number.isNaN(currentEditingTg2dcIdx)) {
+            url = `${API}/tg2dc/${currentEditingTg2dcIdx}`;
             method = 'PUT';
         }
         
@@ -3570,7 +3686,7 @@ document.getElementById('form-tg2dc')?.addEventListener('submit', async e => {
         
         const data = await r.json();
         if (r.ok) { 
-            showToast(currentEditingTg2dcId ? 'TG→DC Mapping updated!' : 'TG→DC Mapping added!'); 
+            showToast(currentEditingTg2dcIdx !== null ? 'TG→DC Mapping updated!' : 'TG→DC Mapping added!'); 
             closeModal('modal-tg2dc'); 
             loadTg2dcChannels(); 
         } else {
@@ -3585,6 +3701,7 @@ loadStats();
 setTimeout(renderCharts, 300);
 connectSSE();
 loadOcrSettings();
+refreshTgUserbotStatus();
 });
 
 // ============================================================

@@ -1199,6 +1199,89 @@ input:checked + .slider:before { transform:translateX(26px); }
     border-color: rgba(239, 68, 68, 0.3);
 }
 
+/* Telegram Userbot Status Pill & Detail Box */
+.tg-userbot-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: rgba(148, 163, 184, 0.12);
+    color: var(--text-secondary);
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+.tg-status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: currentColor;
+}
+.tg-userbot-pill.status-online {
+    background: rgba(16, 185, 129, 0.14);
+    color: #10b981;
+    border-color: rgba(16, 185, 129, 0.45);
+}
+.tg-userbot-pill.status-online .tg-status-dot {
+    box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
+}
+.tg-userbot-pill.status-error {
+    background: rgba(239, 68, 68, 0.14);
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.45);
+}
+.tg-userbot-pill.status-error .tg-status-dot {
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.75);
+}
+.tg-userbot-pill.status-warning {
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+    border-color: rgba(245, 158, 11, 0.4);
+}
+.tg-userbot-status-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+.tg-userbot-account-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 0.83rem;
+    border: 1px solid var(--border-color);
+    background: rgba(255, 255, 255, 0.02);
+}
+.tg-userbot-account-row.is-online {
+    border-color: rgba(16, 185, 129, 0.35);
+    background: rgba(16, 185, 129, 0.06);
+}
+.tg-userbot-account-row.is-error {
+    border-color: rgba(239, 68, 68, 0.4);
+    background: rgba(239, 68, 68, 0.07);
+}
+.tg-userbot-account-row.is-warning {
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.06);
+}
+.tg-userbot-hint {
+    font-size: 0.78rem;
+    color: #fca5a5;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.1);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    line-height: 1.45;
+}
+
 /* ─── Nav Category Headers ───────────────────────────────────── */
 .nav-category {
     font-size: 0.65rem;

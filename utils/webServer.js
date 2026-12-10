@@ -28,6 +28,8 @@ const autoLinkManager   = require('./autoLinkManager');
 const promoManager      = require('./promoManager');
 const botBlasterManager = require('./botBlasterManager');
 const historyForwardManager = require('./historyForwardManager');
+const tgUserbotRegistry = require('./tgUserbotRegistry');
+const tgToDiscordHandler = require('../handlers/tgToDiscordHandler');
 
 // ─── Multer: Watermark upload ─────────────────────────────────
 const storage = multer.diskStorage({
@@ -116,6 +118,7 @@ autoLinkManager.setPushEventFn(pushEvent);
 promoManager.setPushEventFn(pushEvent);
 botBlasterManager.setPushEventFn(pushEvent);
 historyForwardManager.setPushEventFn(pushEvent);
+tgToDiscordHandler.setPushEventFn(pushEvent);
 
 // ─── Main ────────────────────────────────────────────────────
 const FORBIDDEN_PORTS = [5005, 3000, 5000, 3333, 5080, 8080];
@@ -223,12 +226,18 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     const s   = stats.getSummary();
     const mem = process.memoryUsage();
     const toMB = b => parseFloat((b / 1024 / 1024).toFixed(2));
+    const env = envManager.readEnv();
+    const rawTgSessions = env.TG_USER_SESSIONS || env.TG_USER_SESSION || '';
+    tgUserbotRegistry.setConfigState({
+      enabled: (env.TG_TO_DC_ENABLED ?? process.env.TG_TO_DC_ENABLED) !== 'false',
+      hasApiCreds: Boolean((env.TG_API_ID || process.env.TG_API_ID) && (env.TG_API_HASH || process.env.TG_API_HASH)),
+    });
     res.json({
       status: 'ok',
       uptime: s.uptime,
       stats: { forwarded: s.totalForwarded, edits: s.totalEdits, media: s.totalMedia, failed: s.totalFailed },
       system: { heapUsedMB: toMB(mem.heapUsed), freeRamMB: Math.round(os.freemem() / 1024 / 1024), cpuLoad1m: os.loadavg()[0].toFixed(2) },
-      bot:    { telegramBots: tgManager.size, activeChannels: channelMap.size, mutedChannels: mutedChannels.size, blockedUsers: blockedUsersStore.size, storedMessages: messageStore.size },
+      bot:    { telegramBots: tgManager.size, activeChannels: channelMap.size, mutedChannels: mutedChannels.size, blockedUsers: blockedUsersStore.size, storedMessages: messageStore.size, tgUserbot: tgUserbotRegistry.getSummary(rawTgSessions) },
     });
   });
 
@@ -268,6 +277,16 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   app.get('/api/channels', (_, res) => res.json(channelStore.list()));
 
   // ── TG→DC Channels CRUD ──────────────────────────────────────────────
+  app.get('/api/tg2dc/status', (_, res) => {
+    const env = envManager.readEnv();
+    const rawSessions = env.TG_USER_SESSIONS || env.TG_USER_SESSION || '';
+    tgUserbotRegistry.setConfigState({
+      enabled: (env.TG_TO_DC_ENABLED ?? process.env.TG_TO_DC_ENABLED) !== 'false',
+      hasApiCreds: Boolean((env.TG_API_ID || process.env.TG_API_ID) && (env.TG_API_HASH || process.env.TG_API_HASH)),
+    });
+    res.json(tgUserbotRegistry.getSummary(rawSessions));
+  });
+
   app.get('/api/tg2dc', (_, res) => {
     if (!tg2dcStore) return res.json([]);
     res.json(tg2dcStore.list());
