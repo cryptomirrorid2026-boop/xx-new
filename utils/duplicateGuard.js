@@ -28,6 +28,11 @@ class DuplicateGuard {
     return false;
   }
 
+  // Lepas kunci jika proses dibatalkan sebelum forward
+  release(messageId) {
+    this.recent.delete(String(messageId));
+  }
+
   // Hapus entri yang sudah expired
   _cleanup() {
     const now = Date.now();

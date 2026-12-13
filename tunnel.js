@@ -6,38 +6,38 @@ require('dotenv').config({ override: true });
 
 let isShuttingDown = false;
 
-// ─── Single-Instance Guard (Mencegah Instance Tunnel Ganda & Bunuh Zombie) ────
+// ─── Single-Instance Guard (HANYA hentikan instance tunnel milik bot ini) ───
 const dataPath = path.join(__dirname, 'data');
 if (!fs.existsSync(dataPath)) fs.mkdirSync(dataPath, { recursive: true });
-const pidPath = path.join(dataPath, 'tunnel.pid');
+const pidPath      = path.join(dataPath, 'tunnel.pid');
+const cfPidPath    = path.join(dataPath, 'cf.pid');
+const ngrokPidPath = path.join(dataPath, 'ngrok.pid');
 
-try {
-  if (fs.existsSync(pidPath)) {
-    const existingPid = parseInt(fs.readFileSync(pidPath, 'utf8').trim());
-    if (existingPid && existingPid !== process.pid) {
+function killTrackedPid(filePath, label) {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const pid = parseInt(fs.readFileSync(filePath, 'utf8').trim(), 10);
+    if (pid && pid !== process.pid) {
       try {
-        process.kill(existingPid, 0); // Cek apakah masih hidup
-        console.log(`[Tunnel] Menghentikan instance tunnel lama (PID ${existingPid}) agar tidak bentrok...`);
+        process.kill(pid, 0);
+        console.log(`[Tunnel] Menghentikan ${label} lama milik bot ini (PID ${pid})...`);
         if (process.platform === 'win32') {
           const { execSync } = require('child_process');
-          try { execSync(`taskkill /F /T /PID ${existingPid}`, { stdio: 'ignore' }); } catch (_) {}
+          try { execSync(`taskkill /F /T /PID ${pid}`, { stdio: 'ignore' }); } catch (_) {}
         } else {
-          try { process.kill(existingPid, 'SIGKILL'); } catch (_) {}
+          try { process.kill(pid, 'SIGKILL'); } catch (_) {}
         }
       } catch (_) {
-        // PID sebelumnya sudah mati
+        // Proses sudah mati
       }
     }
-  }
-} catch (_) {}
-
-// Matikan juga proses cloudflared liar yang mungkin tertinggal dari sesi sebelumnya
-if (process.platform === 'win32') {
-  try {
-    const { execSync } = require('child_process');
-    execSync('taskkill /F /IM cloudflared.exe', { stdio: 'ignore' });
+    try { fs.unlinkSync(filePath); } catch (_) {}
   } catch (_) {}
 }
+
+killTrackedPid(cfPidPath, 'cloudflared');
+killTrackedPid(ngrokPidPath, 'ngrok');
+killTrackedPid(pidPath, 'tunnel');
 
 try {
   fs.writeFileSync(pidPath, String(process.pid));
@@ -214,6 +214,9 @@ function startCloudflareTunnel() {
 
   console.log(`☁️ Memulai Cloudflare Tunnel (Target Port: http://localhost:${targetPort})...`);
   cfProcess = spawn(cmd, cfArgs, { shell: useShell });
+  try {
+    if (cfProcess.pid) fs.writeFileSync(cfPidPath, String(cfProcess.pid));
+  } catch (_) {}
 
   const handleCfOutput = (data) => {
     const text = data.toString();
@@ -224,6 +227,9 @@ function startCloudflareTunnel() {
         tunnelState.cloudflare = url;
         tunnelState.cfStatus = 'online';
         saveTunnelState();
+        if (typeof process.send === 'function') {
+          try { process.send({ type: 'tunnel_url', provider: 'cloudflare', url }); } catch (_) {}
+        }
       }
     }
   };
@@ -258,6 +264,9 @@ function startNgrokTunnel() {
 
   console.log(`🚇 Memulai Ngrok Tunnel (Target Port: http://localhost:${targetPort})...`);
   ngrokProcess = spawn(npxCmd, ngrokArgs, { shell: true });
+  try {
+    if (ngrokProcess.pid) fs.writeFileSync(ngrokPidPath, String(ngrokProcess.pid));
+  } catch (_) {}
 
   const handleNgrokOutput = (data) => {
     const text = data.toString();
@@ -267,7 +276,7 @@ function startNgrokTunnel() {
       if (tunnelState.ngrokStatus !== 'conflict') {
         tunnelState.ngrokStatus = 'conflict';
         tunnelState.ngrok = null;
-        console.warn(`\n⚠️ [NGROK CONFLICT] Domain Ngrok sedang aktif di project lain.`);
+        console.warn(`\n⚠️ [NGROK CONFLICT] Domain Ngrok sedang aktif di project lain. Menghentikan retry Ngrok agar tidak rebutan domain!`);
         console.log(`💡 Dashboard Mirror Bot tetap aman & online via Cloudflare Tunnel di atas.\n`);
         saveTunnelState();
       }
@@ -305,7 +314,13 @@ function startNgrokTunnel() {
 
   ngrokProcess.on('close', (code) => {
     if (isShuttingDown) return;
-    const delay = tunnelState.ngrokStatus === 'conflict' ? 60000 : 10000;
+    if (tunnelState.ngrokStatus === 'conflict') {
+      console.log('[Ngrok] Dihentikan otomatis karena domain dipakai project lain (anti-tabrakan).');
+      tunnelState.ngrok = null;
+      saveTunnelState();
+      return;
+    }
+    const delay = 15000;
     console.log(`[Ngrok] Process exit with code ${code}. Coba lagi dalam ${Math.round(delay / 1000)} detik...`);
     tunnelState.ngrok = null;
     saveTunnelState();
@@ -332,18 +347,30 @@ startTunnelManager().catch(err => {
 function cleanup() {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log('\n🛑 Menghentikan semua tunnel process...');
+  console.log('\n🛑 Menghentikan tunnel process milik bot ini...');
   if (cfRestartTimeout) clearTimeout(cfRestartTimeout);
   if (ngrokRestartTimeout) clearTimeout(ngrokRestartTimeout);
   if (cfProcess) {
-    try { cfProcess.kill(); } catch (_) {}
+    try {
+      if (process.platform === 'win32' && cfProcess.pid) {
+        require('child_process').execSync(`taskkill /F /T /PID ${cfProcess.pid}`, { stdio: 'ignore' });
+      } else {
+        cfProcess.kill();
+      }
+    } catch (_) {}
   }
   if (ngrokProcess) {
-    try { ngrokProcess.kill(); } catch (_) {}
+    try {
+      if (process.platform === 'win32' && ngrokProcess.pid) {
+        require('child_process').execSync(`taskkill /F /T /PID ${ngrokProcess.pid}`, { stdio: 'ignore' });
+      } else {
+        ngrokProcess.kill();
+      }
+    } catch (_) {}
   }
-  try {
-    if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
-  } catch (_) {}
+  try { if (fs.existsSync(cfPidPath)) fs.unlinkSync(cfPidPath); } catch (_) {}
+  try { if (fs.existsSync(ngrokPidPath)) fs.unlinkSync(ngrokPidPath); } catch (_) {}
+  try { if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath); } catch (_) {}
   process.exit(0);
 }
 

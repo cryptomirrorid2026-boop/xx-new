@@ -3619,12 +3619,20 @@ async function loadTg2dcChannels() {
 
         document.querySelectorAll('.btn-test-tg2dc').forEach(btn => {
             btn.addEventListener('click', async () => {
+                const origHtml = btn.innerHTML;
+                btn.disabled = true;
+                btn.innerHTML = `<i class='bx bx-loader-alt bx-spin'></i> Testing...`;
                 try {
                     const r = await fetch(`${API}/tg2dc/${btn.dataset.idx}/test`, { method: 'POST' });
                     const d = await r.json().catch(() => ({}));
-                    if (r.ok) showToast(`Test webhook OK → ${btn.dataset.name}`, 'success');
-                    else showToast(d.error || 'Webhook test failed', 'error');
-                } catch { showToast('Connection error', 'error'); }
+                    if (r.ok) showToast(d.message || `Test TG→DC OK → ${btn.dataset.name}`, 'success');
+                    else showToast(d.error || 'TG→DC test failed', 'error');
+                } catch {
+                    showToast('Connection error', 'error');
+                } finally {
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                }
             });
         });
 

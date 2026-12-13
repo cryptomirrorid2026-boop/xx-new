@@ -38,7 +38,7 @@ const { registerTelegramCommands } = require('./handlers/telegramCommands');
 const tg2dcStore            = require('./utils/tgToDiscordStore');
 const tg2dcMsgStore         = require('./utils/tgToDiscordMessageStore');
 const tgUserbotRegistry     = require('./utils/tgUserbotRegistry');
-const { registerTgToDiscordHandlers } = require('./handlers/tgToDiscordHandler');
+const { registerTgToDiscordHandlers, disconnectAll: disconnectAllTg2Dc } = require('./handlers/tgToDiscordHandler');
 const memoryGuard           = require('./utils/memoryGuard');
 const autoLinkManager       = require('./utils/autoLinkManager');
 const promoManager          = require('./utils/promoManager');
@@ -194,7 +194,7 @@ const config = {
 // ─── Konfigurasi TG→DC ────────────────────────────────────────────────────────
 const tg2dcConfig = {
   enabled:            process.env.TG_TO_DC_ENABLED !== 'false',
-  forwardBotMessages: process.env.TG_TO_DC_FORWARD_BOT_MESSAGES === 'true',
+  forwardBotMessages: (process.env.FORWARD_BOT_MESSAGES !== 'false') || (process.env.TG_TO_DC_FORWARD_BOT_MESSAGES === 'true'),
   blacklistWords:     config.blacklistWords, // pakai filter yang sama
   whitelistWords:     config.whitelistWords,
 };
@@ -277,10 +277,17 @@ if (FORBIDDEN_PORTS.includes(HEALTH_PORT)) {
   process.env.PORT = '7080';
   process.env.HEALTH_PORT = '7080';
 }
+let tunnelProc = null;
+function stopTunnelProcess() {
+  if (tunnelProc && !tunnelProc.killed) {
+    try { tunnelProc.kill('SIGTERM'); } catch (_) {}
+  }
+}
+
 if (ENABLE_WEB) {
   startWebServer(tgManager, channelMap, HEALTH_PORT, tg2dcStore);
 
-  // Otomatis aktifkan Tunnel (Cloudflare + Ngrok)
+  // Otomatis aktifkan Tunnel (Cloudflare / Ngrok sesuai konfigurasi)
   const isCloudEnv = Boolean(process.env.RAILWAY_ENVIRONMENT || process.env.RENDER || process.env.ENABLE_TUNNEL === 'false');
 
   if (isCloudEnv) {
@@ -291,9 +298,9 @@ if (ENABLE_WEB) {
       const path = require('path');
       const tunnelScript = path.join(__dirname, 'tunnel.js');
       if (require('fs').existsSync(tunnelScript)) {
-        logger.info('🚀 Memulai Tunnel Process (Cloudflare + Ngrok)...');
-        const tProc = fork(tunnelScript, [], { stdio: 'inherit' });
-        tProc.on('error', (err) => {
+        logger.info('🚀 Memulai Tunnel Process...');
+        tunnelProc = fork(tunnelScript, [], { stdio: 'inherit' });
+        tunnelProc.on('error', (err) => {
           logger.warn('Tunnel process error:', err.message);
         });
       }
@@ -328,6 +335,52 @@ autoLinkManager.init(discordRegistry);
 // Inisialisasi PromoManager (Bot Promosi Multi-Token)
 promoManager.init(discordRegistry, tgManager);
 
+function startTg2DcOnce(discordClient = null) {
+  if (tg2dcInitialized) return;
+  tg2dcInitialized = true;
+
+  const freshEnv = envManager.readEnv();
+  const isEnabled = (freshEnv.TG_TO_DC_ENABLED ?? process.env.TG_TO_DC_ENABLED) !== 'false';
+  const rawSessions = freshEnv.TG_USER_SESSIONS || freshEnv.TG_USER_SESSION || process.env.TG_USER_SESSIONS || process.env.TG_USER_SESSION || '';
+  const hasSessions = !!rawSessions.trim();
+  const hasApiCreds = !!((freshEnv.TG_API_ID || process.env.TG_API_ID) && (freshEnv.TG_API_HASH || process.env.TG_API_HASH));
+
+  if (!isEnabled) {
+    tgUserbotRegistry.setConfigState({ enabled: false, hasApiCreds });
+    logger.info('TG→DC: Dinonaktifkan (TG_TO_DC_ENABLED=false di .env)');
+    return;
+  }
+
+  tgUserbotRegistry.setConfigState({
+    enabled: true,
+    hasApiCreds,
+    configError: (!hasSessions || !hasApiCreds)
+      ? 'TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset'
+      : null,
+  });
+
+  if (!hasSessions || !hasApiCreds) {
+    logger.warn('TG→DC: Tidak aktif — TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
+    if (typeof pushEvent === 'function') {
+      pushEvent('warning', 'TG→DC tidak aktif: TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
+    }
+    return;
+  }
+
+  logger.info(`TG→DC: ${tg2dcStore.size} mapping ditemukan, memulai userbot...`);
+  registerTgToDiscordHandlers(discordClient, tg2dcConfig).catch(err => {
+    logger.error('TG→DC: Gagal inisialisasi userbot', err.message?.substring(0, 80));
+  });
+}
+
+// Fallback mandiri: tetap jalankan TG→DC walaupun Discord token lambat/gagal login
+if (discordTokens.length === 0) {
+  startTg2DcOnce(null);
+} else {
+  const tgFallbackTimer = setTimeout(() => startTg2DcOnce(null), 8000);
+  if (tgFallbackTimer.unref) tgFallbackTimer.unref();
+}
+
 discordTokens.forEach((token, idx) => {
   const accountNum = idx + 1;
 
@@ -348,36 +401,8 @@ discordTokens.forEach((token, idx) => {
       channelStore.start24hAutoHealthCheck(discordRegistry, 10 * 60 * 1000, pushEvent);
     }
     
-    // Inisialisasi TG->DC menggunakan client pertama yang ready
-    if (!tg2dcInitialized && tg2dcConfig.enabled) {
-      tg2dcInitialized = true;
-      const hasSessions = !!(process.env.TG_USER_SESSIONS || process.env.TG_USER_SESSION);
-      const hasApiCreds = !!(process.env.TG_API_ID && process.env.TG_API_HASH);
-
-      tgUserbotRegistry.setConfigState({
-        enabled: true,
-        hasApiCreds,
-        configError: (!hasSessions || !hasApiCreds)
-          ? 'TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset'
-          : null,
-      });
-
-      if (!hasSessions || !hasApiCreds) {
-        logger.warn('TG→DC: Tidak aktif — TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
-        if (typeof pushEvent === 'function') {
-          pushEvent('warning', 'TG→DC tidak aktif: TG_API_ID, TG_API_HASH, atau TG_USER_SESSIONS belum diset.');
-        }
-      } else {
-        logger.info(`TG→DC: ${tg2dcStore.size} mapping ditemukan, memulai userbot...`);
-        registerTgToDiscordHandlers(client, tg2dcConfig).catch(err => {
-          logger.error('TG→DC: Gagal inisialisasi userbot', err.message?.substring(0, 80));
-        });
-      }
-    } else if (!tg2dcInitialized && !tg2dcConfig.enabled && accountNum === 1) {
-      tg2dcInitialized = true;
-      tgUserbotRegistry.setConfigState({ enabled: false, hasApiCreds: !!(process.env.TG_API_ID && process.env.TG_API_HASH) });
-      logger.info('TG→DC: Dinonaktifkan (TG_TO_DC_ENABLED=false di .env)');
-    }
+    // Inisialisasi TG->DC menggunakan client pertama yang ready (atau lanjutkan jika belum berjalan)
+    startTg2DcOnce(client);
   });
 
   // ─── Real-time Event Deteksi Channel Dihapus / Hilang Akses ───
@@ -457,8 +482,10 @@ setInterval(() => {
 }, 60 * 60 * 1000);
 
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────
-process.on('SIGINT', () => {
+function gracefulExit() {
   logger.warn('Menghentikan bot...');
+  stopTunnelProcess();
+  disconnectAllTg2Dc().catch(() => {});
   const s   = stats.getSummary();
   const dlq = forwardQueue.stats;
   logger.info(
@@ -466,7 +493,11 @@ process.on('SIGINT', () => {
     `Forward: ${s.totalForwarded} | Gagal: ${s.totalFailed} | DLQ: ${dlq.queued} queued, ${dlq.permanent} permanen`
   );
   process.exit(0);
-});
+}
+
+process.on('SIGINT', gracefulExit);
+process.on('SIGTERM', gracefulExit);
+process.on('mirror_cleanup_tunnel', stopTunnelProcess);
 
 process.on('unhandledRejection', err => {
   logger.error('Unhandled Rejection (Safe Guard)', err?.stack || err?.message || String(err));

@@ -333,6 +333,179 @@ function getTargetChannelId(channel) {
   return channel.id;
 }
 
+const DC_WEBHOOK_MAX_TEXT  = 1950;
+const DC_WEBHOOK_MAX_FILES = 10;
+const DC_WEBHOOK_MAX_BYTES = 24 * 1024 * 1024;
+const AUTO_UNFURL_EMBED_TYPES = new Set(['image', 'gifv', 'video', 'link', 'auto_moderation_message', 'poll_result']);
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+// Discord menolak username webhook yang mengandung "discord"/"clyde" atau panjang < 2 karakter
+function sanitizeDcWebhookUsername(name) {
+  let n = String(name || 'Nexus Mirror')
+    .replace(/discord/gi, 'dіscord')
+    .replace(/clyde/gi, 'clydе')
+    .replace(/```/g, '')
+    .trim();
+  if (!n) n = 'Nexus Mirror';
+  if (n.length < 2) n = `${n} •`;
+  return n.substring(0, 80);
+}
+
+// Pecah pesan > 1950 karakter agar tidak ditolak limit 2000 karakter Discord Webhook
+function splitDcWebhookText(text, maxLen = DC_WEBHOOK_MAX_TEXT) {
+  if (!text) return [];
+  const chunks = [];
+  let remaining = String(text);
+  while (remaining.length > maxLen) {
+    let cut = remaining.lastIndexOf('\n', maxLen);
+    if (cut < maxLen * 0.5) cut = remaining.lastIndexOf(' ', maxLen);
+    if (cut < maxLen * 0.5) cut = maxLen;
+    chunks.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut).replace(/^\n+/, '');
+  }
+  if (remaining.trim() !== '' || chunks.length === 0) chunks.push(remaining);
+  return chunks.filter(c => c !== '');
+}
+
+// Kelompokkan file agar tiap request webhook <= 10 file dan <= 24 MB
+function chunkDcWebhookFiles(files) {
+  const groups = [];
+  let cur = [];
+  let bytes = 0;
+  for (const f of files) {
+    const size = f.attachment?.length || 0;
+    if (cur.length >= DC_WEBHOOK_MAX_FILES || (cur.length > 0 && bytes + size > DC_WEBHOOK_MAX_BYTES)) {
+      groups.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(f);
+    bytes += size;
+  }
+  if (cur.length > 0) groups.push(cur);
+  return groups;
+}
+
+// Ambil rich/custom embeds yang valid untuk dikirim via Discord Webhook (maks 10 embed)
+function extractValidDiscordEmbeds(embeds, hasTextContent = false) {
+  if (!Array.isArray(embeds) || embeds.length === 0) return [];
+  return embeds
+    .filter(e => {
+      if (!e) return false;
+      // Jika tidak ada teks sama sekali tapi hanya embed gambar/link, tetap sertakan bila punya konten visual
+      if (!e.type || e.type === 'rich' || e.type === 'article') return true;
+      if (!hasTextContent && (e.title || e.description || e.image?.url || e.thumbnail?.url)) return true;
+      return !AUTO_UNFURL_EMBED_TYPES.has(e.type);
+    })
+    .slice(0, 10)
+    .map(e => (typeof e.toJSON === 'function' ? e.toJSON() : e));
+}
+
+/**
+ * Unwrap Discord Native Forwarded Messages (message.messageSnapshots):
+ * Pada fitur Forward bawaan Discord, content/embeds/attachments asli disimpan di messageSnapshots.
+ */
+function unwrapMessageSnapshot(message) {
+  if (!message || !message.messageSnapshots || !(message.messageSnapshots.size > 0)) {
+    return message;
+  }
+  const snap = typeof message.messageSnapshots.first === 'function'
+    ? message.messageSnapshots.first()
+    : Array.from(message.messageSnapshots.values())[0];
+  if (!snap) return message;
+
+  const mergedContent = [message.content, snap.content].filter(Boolean).join('\n').trim();
+  const mergedEmbeds = (message.embeds?.length > 0) ? message.embeds : (snap.embeds || []);
+  const mergedAttachments = (message.attachments?.size > 0) ? message.attachments : (snap.attachments || message.attachments);
+  const mergedStickers = (message.stickers?.size > 0) ? message.stickers : (snap.stickers || message.stickers);
+
+  return new Proxy(message, {
+    get(target, prop) {
+      if (prop === 'content') return mergedContent;
+      if (prop === 'embeds') return mergedEmbeds;
+      if (prop === 'attachments') return mergedAttachments;
+      if (prop === 'stickers') return mergedStickers;
+      return target[prop];
+    }
+  });
+}
+
+/**
+ * Kirim satu bagian pesan ke Discord Webhook dengan FormData baru tiap attempt & retry 429/5xx.
+ */
+async function postDiscordWebhookPart(dcWebhookUrl, threadId, part, username, avatarUrl) {
+  const cleanUrl = String(dcWebhookUrl || '').trim();
+  const urlParams = new URLSearchParams();
+  urlParams.append('wait', 'true');
+  if (threadId) urlParams.append('thread_id', String(threadId).trim());
+  const postUrl = `${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}${urlParams.toString()}`;
+
+  let useAvatar = avatarUrl || undefined;
+  const safeUsername = sanitizeDcWebhookUsername(username);
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const payload = {
+        username: safeUsername,
+        allowed_mentions: { parse: ['roles', 'users', 'everyone'] },
+      };
+      if (useAvatar) payload.avatar_url = useAvatar;
+      if (part.content) payload.content = part.content;
+      if (part.embeds?.length > 0) payload.embeds = part.embeds;
+
+      let res;
+      if (part.files?.length > 0) {
+        const formData = new FormData();
+        part.files.forEach((f, idx) => {
+          formData.append(`file${idx}`, f.attachment, { filename: f.name || `file_${idx}` });
+        });
+        formData.append('payload_json', JSON.stringify(payload));
+        res = await axios.post(postUrl, formData, {
+          headers: formData.getHeaders(),
+          timeout: 45000,
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+        });
+      } else {
+        res = await axios.post(postUrl, payload, {
+          headers: { 'Content-Type': 'application/json' },
+          timeout: 30000,
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+        });
+      }
+      return res.data?.id || null;
+    } catch (err) {
+      lastErr = err;
+      const status = err.response?.status;
+      if (status === 429) {
+        const rawRetry = Number(err.response?.data?.retry_after || 2);
+        const waitMs = rawRetry > 60 ? rawRetry : Math.ceil(rawRetry * 1000);
+        logger.warn(`DC→DC: Webhook rate-limit (429), tunggu ${waitMs}ms lalu retry (${attempt + 1}/4)...`);
+        await sleep(waitMs);
+        continue;
+      }
+      if (status >= 500 && attempt < 2) {
+        await sleep(1500);
+        continue;
+      }
+      if (status === 400 && useAvatar) {
+        useAvatar = undefined;
+        continue;
+      }
+      const detail = err.response?.data ? JSON.stringify(err.response.data).substring(0, 180) : err.message;
+      throw new Error(`DC Webhook HTTP ${status || '?'}: ${detail}`);
+    }
+  }
+
+  const detail = lastErr?.response?.data ? JSON.stringify(lastErr.response.data).substring(0, 180) : lastErr?.message;
+  throw new Error(`DC Webhook gagal: ${detail}`);
+}
+
 // ─── Kirim Admin Alert ke Telegram ───────────────────────────────────────────
 async function sendSpamAdminAlert(tgManager, message, reason, action, isDeleted = true) {
   const adminId     = process.env.ADMIN_TELEGRAM_ID;
@@ -637,116 +810,126 @@ async function doForward(message, target, tgManager, config, rateLimiter) {
 
     // Filter: Only with media / embeds (abaikan pure chatter jika aktif)
     const onlyWithMedia = target.dcOnlyWithMedia || process.env.DC_TO_DC_ONLY_WITH_MEDIA === 'true';
-    const hasMediaOrEmbed = (message.attachments?.size > 0) || (message.embeds?.length > 0);
+    const hasMediaOrEmbed = (message.attachments?.size > 0) || (message.embeds?.length > 0) || (message.stickers?.size > 0);
     if (onlyWithMedia && !hasMediaOrEmbed) {
       logger.info('DC→DC: Pesan teks tanpa media/embed diabaikan (OnlyWithMedia)', makeLabel(message, 'DC'));
       return null;
     }
 
-    try {
-      // Whitelabeling / Profile Masking
-      const customUsername = target.dcCustomUsername || process.env.DC_TO_DC_CUSTOM_NAME;
-      const customAvatar = target.dcCustomAvatarUrl || process.env.DC_TO_DC_CUSTOM_AVATAR;
+    // Whitelabeling / Profile Masking (disanitasi agar tidak ditolak Discord Webhook)
+    const customUsername = target.dcCustomUsername || process.env.DC_TO_DC_CUSTOM_NAME;
+    const customAvatar = target.dcCustomAvatarUrl || process.env.DC_TO_DC_CUSTOM_AVATAR;
+    const username = sanitizeDcWebhookUsername(
+      customUsername || message.member?.displayName || message.author?.username || 'Nexus Mirror'
+    );
+    const avatarUrl = customAvatar || (typeof message.author?.displayAvatarURL === 'function' ? message.author.displayAvatarURL() : undefined);
 
-      const payload = {
-        username: (customUsername || message.member?.displayName || message.author?.username || 'Nexus Mirror').substring(0, 80),
-        avatar_url: customAvatar || message.author?.displayAvatarURL(),
-        allowed_mentions: { parse: ['roles', 'users', 'everyone'] }
-      };
+    let content = message.content ? message.content.trim() : '';
 
-      let content = message.content ? message.content.trim() : '';
+    // Auto-strip invite links
+    const shouldStrip = target.dcStripInvites !== false && process.env.DC_TO_DC_STRIP_INVITES !== 'false';
+    if (shouldStrip && content) {
+      content = stripDiscordInvites(content);
+    }
 
-      // Auto-strip invite links
-      const shouldStrip = target.dcStripInvites !== false && process.env.DC_TO_DC_STRIP_INVITES !== 'false';
-      if (shouldStrip && content) {
-        content = stripDiscordInvites(content);
-      }
-
-      // Mentions translation
-      if (content !== '') {
+    // Mentions translation
+    if (content !== '') {
+      try {
         content = await translateDcToDcMentions(message.client, content, message.guild, dcWebhookUrl);
+      } catch (_) {}
+    }
+
+    // Reply Quote Context
+    const enableReplyQuote = process.env.DC_TO_DC_REPLY_QUOTE !== 'false';
+    if (enableReplyQuote && message.reference?.messageId) {
+      const wbInfo = await getDcWebhookInfo(dcWebhookUrl);
+      const quoteHeader = await formatReplyQuote(message, wbInfo?.guildId, wbInfo?.channelId);
+      if (quoteHeader) {
+        content = quoteHeader + content;
       }
+    }
 
-      // Reply Quote Context
-      const enableReplyQuote = process.env.DC_TO_DC_REPLY_QUOTE !== 'false';
-      if (enableReplyQuote && message.reference?.messageId) {
-        const wbInfo = await getDcWebhookInfo(dcWebhookUrl);
-        const quoteHeader = await formatReplyQuote(message, wbInfo?.guildId, wbInfo?.channelId);
-        if (quoteHeader) {
-          content = quoteHeader + content;
-        }
-      }
+    // Auto-Ping
+    const autoPing = target.dcAutoPing || process.env.DC_TO_DC_AUTO_PING;
+    if (autoPing && autoPing.trim() !== '') {
+      content = (content ? content + '\n\n' : '') + autoPing.trim();
+    }
 
-      // Auto-Ping
-      const autoPing = target.dcAutoPing || process.env.DC_TO_DC_AUTO_PING;
-      if (autoPing && autoPing.trim() !== '') {
-        content = (content ? content + '\n\n' : '') + autoPing.trim();
-      }
-
-      if (content !== '') {
-        payload.content = content;
-      }
-
-      if (message.embeds?.length > 0) {
-        const validEmbeds = message.embeds
-          .filter(e => e.type === 'rich' || e.type === 'article')
-          .map(e => e.toJSON ? e.toJSON() : e);
-        if (validEmbeds.length > 0) payload.embeds = validEmbeds;
-      }
-
-      const formData = new FormData();
-      let hasFiles = false;
-
-      if (message.attachments?.size > 0) {
-        const attachArray = Array.from(message.attachments.values());
-        const targetChannelId = getTargetChannelId(message.channel) || message.channelId;
-        const processed = await Promise.all(attachArray.map(a => processDiscordMedia(a, targetChannelId)));
-        processed.forEach((p, index) => {
+    // Lampiran file (tahan gagal per-item: jika gagal crop/download 1 file, fallback ke URL asli)
+    const files = [];
+    if (message.attachments?.size > 0) {
+      const targetChannelId = getTargetChannelId(message.channel) || message.channelId;
+      for (const a of message.attachments.values()) {
+        try {
+          const p = await processDiscordMedia(a, targetChannelId);
           if (typeof p === 'string') {
-            payload.content = (payload.content ? payload.content + '\n' : '') + p;
-          } else {
-            formData.append(`file${index}`, p.attachment, { filename: p.name });
-            hasFiles = true;
+            content = (content ? content + '\n' : '') + p;
+          } else if (p && p.attachment) {
+            files.push(p);
           }
-        });
-      }
-
-      formData.append('payload_json', JSON.stringify(payload));
-
-      if (payload.content || payload.embeds?.length > 0 || hasFiles) {
-        let postUrl = dcWebhookUrl;
-        const threadId = target.dcThreadId;
-        const urlParams = new URLSearchParams();
-        urlParams.append('wait', 'true');
-        if (threadId) {
-          urlParams.append('thread_id', threadId);
+        } catch (mediaErr) {
+          logger.warn(`DC→DC: Gagal proses media (${a.name}), fallback ke URL asli`, mediaErr.message?.substring(0, 80));
+          if (a.url) content = (content ? content + '\n' : '') + a.url;
         }
-        postUrl = `${postUrl}${postUrl.includes('?') ? '&' : '?'}${urlParams.toString()}`;
-
-        const res = await axios.post(postUrl, formData, {
-          headers: formData.getHeaders(),
-          timeout: 30000,
-        });
-
-        if (res.data && res.data.id) {
-          dcMsgIdOut = res.data.id;
-        }
-        logger.info('✅ Ter-forward ke DC Webhook', makeLabel(message, 'DC'));
       }
-    } catch (err) {
-      const errMsg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
-      logger.error('❌ Gagal forward ke DC Webhook', errMsg);
+    }
+
+    // Sticker Discord (webhook tidak punya field sticker, teruskan sebagai link gambar sticker)
+    if (message.stickers?.size > 0) {
+      for (const st of message.stickers.values()) {
+        const stUrl = st.url || (st.id ? `https://media.discordapp.net/stickers/${st.id}.png` : null);
+        if (stUrl) content = (content ? content + '\n' : '') + stUrl;
+      }
+    }
+
+    const validEmbeds = extractValidDiscordEmbeds(message.embeds, Boolean(content));
+    const textChunks = splitDcWebhookText(content, DC_WEBHOOK_MAX_TEXT);
+    const fileGroups = chunkDcWebhookFiles(files);
+
+    const parts = textChunks.map(t => ({ content: t }));
+    if (parts.length === 0) parts.push({ content: '' });
+    if (validEmbeds.length > 0) parts[0].embeds = validEmbeds;
+    if (fileGroups.length > 0) {
+      parts[parts.length - 1].files = fileGroups[0];
+      for (let i = 1; i < fileGroups.length; i++) {
+        parts.push({ content: '', files: fileGroups[i] });
+      }
+    }
+
+    for (let pi = 0; pi < parts.length; pi++) {
+      const part = parts[pi];
+      if (!part.content && !(part.embeds?.length > 0) && !(part.files?.length > 0)) continue;
+      const sentId = await postDiscordWebhookPart(dcWebhookUrl, target.dcThreadId, part, username, avatarUrl);
+      if (sentId) dcMsgIdOut = sentId;
+      if (parts.length > 1 && pi < parts.length - 1) await sleep(350);
+    }
+
+    if (dcMsgIdOut) {
+      logger.info('✅ Ter-forward ke DC Webhook', makeLabel(message, 'DC'));
     }
     return dcMsgIdOut;
   };
 
+  const hasTgTarget = Boolean(tgChatId);
+  const hasDcTarget = Boolean(dcWebhookUrl);
+
   // Eksekusi Paralel (Telegram & Discord Webhook dikirim bersamaan)
-  await Promise.allSettled([
+  const [tgResult, dcResult] = await Promise.allSettled([
     forwardToTelegram(),
     forwardToDiscord()
   ]);
 
-  // Simpan mapping untuk delete/edit/reply sync
+  const tgErr = tgResult.status === 'rejected' ? tgResult.reason : null;
+  const dcErr = dcResult.status === 'rejected' ? dcResult.reason : null;
+
+  if (dcErr) {
+    logger.error('❌ Gagal forward ke DC Webhook', dcErr.message || String(dcErr));
+  }
+  if (tgErr) {
+    logger.error('❌ Gagal forward ke Telegram', tgErr.message || String(tgErr));
+  }
+
+  // Simpan mapping untuk delete/edit/reply sync jika minimal salah satu berhasil
   if (tgMsgId || dcMsgIdOut) {
     const targetChannelId = getTargetChannelId(message.channel) || message.channelId;
     messageStore.set(message.id, tgChatId, tgMsgId, botKey, msgType, dcWebhookUrl, dcMsgIdOut);
@@ -756,7 +939,36 @@ async function doForward(message, target, tgManager, config, rateLimiter) {
     }
   }
 
-  return tgMsgId;
+  // Jika SEMUA target yang dikonfigurasi gagal, lempar error ke handleNewMessage agar masuk Multi-Token Fallback & DLQ!
+  const allConfiguredFailed =
+    (hasTgTarget && !hasDcTarget && tgErr) ||
+    (!hasTgTarget && hasDcTarget && dcErr) ||
+    (hasTgTarget && hasDcTarget && tgErr && dcErr);
+
+  if (allConfiguredFailed) {
+    throw (dcErr || tgErr);
+  }
+
+  // Jika pengiriman dual-target (TG + DC) tetapi hanya SALAH SATU yang gagal, antrekan target yang gagal saja ke DLQ
+  if (hasTgTarget && hasDcTarget) {
+    if (dcErr && !tgErr) {
+      const onlyDcTarget = { ...target, tgChatId: '' };
+      pushEvent('warning', `⚠️ TG terkirim, DC Webhook gagal di <b>#${escapeHtmlMin(message.channel?.name || message.channelId)}</b> — masuk antrean retry`);
+      forwardQueue.addFailed(
+        () => doForward(message, onlyDcTarget, tgManager, config, rateLimiter),
+        makeLabel(message, 'DC')
+      );
+    } else if (tgErr && !dcErr) {
+      const onlyTgTarget = { ...target, dcWebhookUrl: null };
+      pushEvent('warning', `⚠️ DC Webhook terkirim, TG gagal di <b>#${escapeHtmlMin(message.channel?.name || message.channelId)}</b> — masuk antrean retry`);
+      forwardQueue.addFailed(
+        () => doForward(message, onlyTgTarget, tgManager, config, rateLimiter),
+        makeLabel(message, botKey)
+      );
+    }
+  }
+
+  return tgMsgId || dcMsgIdOut;
 }
 
 // ─── Mini HTML escape untuk log string ───────────────────────────────────────
@@ -770,16 +982,19 @@ async function handleNewMessage(message, channelMap, tgManager, config, rateLimi
   const target = channelMap.get(targetChannelId);
   if (!target) return;
 
+  // Fetch partial message lebih dulu agar client yang gagal fetch tidak mengunci akun lain
+  if (message.partial) {
+    try { message = await message.fetch(); } catch { return; }
+  }
+
   // ① Anti-duplicate (multi-akun & persisten)
   if (duplicateGuard.isDuplicate(message.id) || !messageStore.lock(message.id)) {
     logger.info('Duplikat dilewati', `msgId: ${message.id}`);
     return;
   }
 
-  // Fetch partial message jika belum lengkap
-  if (message.partial) {
-    try { message = await message.fetch(); } catch { return; }
-  }
+  // Unwrap fitur Forwarded Message bawaan Discord (messageSnapshots)
+  message = unwrapMessageSnapshot(message);
 
   // Skip bot jika tidak diforward
   if (message.author?.bot && !config.forwardBotMessages) return;
@@ -863,19 +1078,22 @@ async function handleNewMessage(message, channelMap, tgManager, config, rateLimi
   // ③ Partial word filter — hanya hapus kata terlarang, pesan tetap diteruskan
   message = applyWordFilter(message);
 
-  // Jika setelah filter konten menjadi kosong dan tidak ada media, lewati
-  if (!message.content && !(message.attachments?.size > 0) && !(message.embeds?.length > 0)) {
+  // Jika setelah filter konten menjadi kosong dan tidak ada media/embed/sticker, lewati
+  if (!message.content && !(message.attachments?.size > 0) && !(message.embeds?.length > 0) && !(message.stickers?.size > 0)) {
     logger.info('Pesan kosong setelah word filter, dilewati', `#${message.channel?.name}`);
     return;
   }
 
   const authorName  = message.member?.displayName || message.author?.username || 'Unknown';
   const channelName = message.channel?.name || message.channelId;
-  const { botKey, tgThreadId } = target;
+  const { botKey, tgThreadId, tgChatId, dcWebhookUrl } = target;
   const hasMedia = (message.attachments?.size || 0) > 0;
+  const destLabel = (tgChatId && dcWebhookUrl)
+    ? `TG Bot#${botKey} + DC`
+    : (dcWebhookUrl ? 'DC Webhook' : `TG Bot#${botKey}`);
 
   logger.forward(
-    `${authorName} → TG Bot#${botKey}`,
+    `${authorName} → ${destLabel}`,
     `#${channelName} | media: ${message.attachments?.size || 0}${tgThreadId ? ' | topic' : ''}`
   );
 
@@ -888,14 +1106,14 @@ async function handleNewMessage(message, channelMap, tgManager, config, rateLimi
   }
 
   try {
-    const tgMsgId = await doForward(message, target, tgManager, config, rateLimiter);
-    logger.success(`Diteruskan → TG Bot#${botKey}`, `msgId: ${tgMsgId}`);
+    const outId = await doForward(message, target, tgManager, config, rateLimiter);
+    logger.success(`Diteruskan → ${destLabel}`, `msgId: ${outId}`);
     // Push ke SSE live log
     if (hasMedia) {
-      pushEvent('media', `🖼️ Media sent: <b>#${channelName}</b> → Bot #${botKey}`);
+      pushEvent('media', `🖼️ Media sent: <b>#${channelName}</b> → ${destLabel}`);
     } else {
-      const preview = (message.content || '').substring(0, 60).replace(/</g,'&lt;');
-      pushEvent('success', `🟢 Forwarded: "${preview}" → <b>#${channelName}</b> (Bot #${botKey})`);
+      const preview = (message.content || message.embeds?.[0]?.title || '').substring(0, 60).replace(/</g,'&lt;');
+      pushEvent('success', `🟢 Forwarded: "${preview}" → <b>#${channelName}</b> (${destLabel})`);
     }
   } catch (err) { // MULTI_TOKEN_FALLBACK
     const errMsg = err?.message || String(err);
@@ -972,7 +1190,13 @@ async function handleDeletedMessage(message, tgManager) {
 
   if (dcWebhookUrl && dcMsgId) {
     try {
-      await axios.delete(`${dcWebhookUrl}/messages/${dcMsgId}`);
+      const delTargetId = getTargetChannelId(message.channel) || message.channelId;
+      const delThreadId = channelStore.find(delTargetId)?.dcThreadId || null;
+      const delBase = String(dcWebhookUrl).split('?')[0];
+      const delUrl = delThreadId
+        ? `${delBase}/messages/${dcMsgId}?thread_id=${encodeURIComponent(delThreadId)}`
+        : `${delBase}/messages/${dcMsgId}`;
+      await axios.delete(delUrl, { timeout: 15000 });
       logger.info('🗑️  DC Delete sync OK', `dcMsgId: ${dcMsgId}`);
     } catch(err) {
       if (err.response?.status === 404 || err.response?.data?.code === 10008) {
@@ -997,6 +1221,7 @@ async function handleEditedMessage(oldMessage, newMessage, channelMap, tgManager
   if (message.partial) {
     try { message = await message.fetch(); } catch { return; }
   }
+  message = unwrapMessageSnapshot(message);
 
   if (blockedUsersStore.has(message.author?.id)) return;
 
@@ -1036,18 +1261,22 @@ async function handleEditedMessage(oldMessage, newMessage, channelMap, tgManager
         let editContent = message.content ? message.content.trim() : null;
         if (editContent) {
           editContent = await translateDcToDcMentions(message.client, editContent, message.guild, dcWebhookUrl);
+          if (editContent.length > 2000) editContent = editContent.substring(0, 1997) + '...';
         }
         const payload = { content: editContent };
         if (message.embeds?.length > 0) {
-          const validEmbeds = message.embeds
-            .filter(e => e.type === 'rich' || e.type === 'article')
-            .map(e => e.toJSON ? e.toJSON() : e);
-          payload.embeds = validEmbeds;
+          payload.embeds = extractValidDiscordEmbeds(message.embeds, Boolean(editContent));
         } else {
           payload.embeds = [];
         }
 
-        await axios.patch(`${dcWebhookUrl}/messages/${dcMsgId}`, payload);
+        const editTargetId = getTargetChannelId(message.channel) || message.channelId;
+        const editTarget = channelMap.get(editTargetId);
+        const patchUrl = editTarget?.dcThreadId
+          ? `${dcWebhookUrl.split('?')[0]}/messages/${dcMsgId}?thread_id=${encodeURIComponent(editTarget.dcThreadId)}`
+          : `${dcWebhookUrl.split('?')[0]}/messages/${dcMsgId}`;
+
+        await axios.patch(patchUrl, payload, { timeout: 20000 });
         logger.info('✏️  DC Edit sync OK', `dcMsgId: ${dcMsgId}`);
         if (!editedTg) return; // Prevent fallthrough if TG edit didn't happen but DC did
       } catch (err) {
@@ -1062,24 +1291,29 @@ async function handleEditedMessage(oldMessage, newMessage, channelMap, tgManager
     if (editedTg || (dcWebhookUrl && dcMsgId)) return;
   }
 
-  // Fallback: kirim pesan edit sebagai pesan baru
+  // Fallback: kirim pesan edit sebagai pesan baru (termasuk jika pesan awal hanya placeholder kosong atau gagal terkirim)
   const targetChannelId = getTargetChannelId(message.channel) || message.channelId;
   const target = channelMap.get(targetChannelId);
   if (!target) return;
 
-  const { tgChatId, botKey } = target;
-  if (!tgChatId) return; // Hindari error chat_id is empty jika channel khusus DC Webhook
-  const tgBot = tgManager.get(botKey);
-  if (!tgBot) return;
+  const { tgChatId, botKey, dcWebhookUrl } = target;
+  if (!tgChatId && !dcWebhookUrl) return;
+  if (!dcWebhookUrl && tgChatId && !tgManager.get(botKey)) return;
 
   const { filtered } = shouldFilter(message, config);
   if (filtered) return;
 
   try {
-    const text = formatEditedMessage(message, config);
-    await rateLimiter.add(() => safeSendMessage(tgBot, tgChatId, text));
-    stats.recordEdit();
-    logger.info('✏️  Edit diteruskan (baru)', `#${message.channel?.name}`);
+    if (dcWebhookUrl) {
+      await doForward(message, target, tgManager, config, rateLimiter);
+      logger.info('✏️  Edit diteruskan (baru)', `#${message.channel?.name}`);
+    } else {
+      const text = formatEditedMessage(message, config);
+      const tgBot = tgManager.get(botKey);
+      await rateLimiter.add(() => safeSendMessage(tgBot, tgChatId, text));
+      stats.recordEdit();
+      logger.info('✏️  Edit diteruskan (baru)', `#${message.channel?.name}`);
+    }
   } catch (err) {
     logger.error('Gagal forward edit', err.message);
   }

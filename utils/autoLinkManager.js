@@ -42,12 +42,43 @@ function cleanChannelName(str) {
     .replace(/^-+|-+$/g, '');
 }
 
+/**
+ * Cek apakah channel di server sumber merupakan channel teks/pengumuman/forum yang dapat di-mirror:
+ * - 0 / 'GUILD_TEXT' (Text Channel biasa #)
+ * - 5 / 'GUILD_NEWS' / 'GUILD_ANNOUNCEMENT' (Announcement Channel 📢)
+ * - 15 / 'GUILD_FORUM' (Forum Channel)
+ */
+function isSourceMirrorableChannel(c) {
+  if (!c) return false;
+  const t = c.type;
+  return (
+    t === 0 || t === 'GUILD_TEXT' ||
+    t === 5 || t === 'GUILD_NEWS' || t === 'GUILD_ANNOUNCEMENT' ||
+    t === 15 || t === 'GUILD_FORUM'
+  );
+}
+
+/**
+ * Cek apakah channel di server tujuan mendukung pemasangan Webhook teks:
+ * - 0 / 'GUILD_TEXT'
+ * - 5 / 'GUILD_NEWS' / 'GUILD_ANNOUNCEMENT'
+ */
+function isTargetTextChannel(c) {
+  if (!c) return false;
+  const t = c.type;
+  return (
+    t === 0 || t === 'GUILD_TEXT' ||
+    t === 5 || t === 'GUILD_NEWS' || t === 'GUILD_ANNOUNCEMENT'
+  );
+}
+
 class AutoLinkManager {
   constructor() {
     this.rules = [];
     this.registry = null;
     this.pushEventFn = null;
     this._hookedClients = new WeakSet();
+    this._startupSyncScheduled = false;
     this._ensureDir();
     this._loadRules();
   }
@@ -124,10 +155,22 @@ class AutoLinkManager {
     if (!client || this._hookedClients.has(client)) return;
     this._hookedClients.add(client);
 
+    // Auto-heal saat startup: lengkapi channel baru / channel Announcement (📢) yang sempat terlewat saat bot mati
+    if (!this._startupSyncScheduled) {
+      this._startupSyncScheduled = true;
+      client.once('ready', () => {
+        setTimeout(() => {
+          this.syncMissingOnStartup().catch(err => {
+            logger.warn('AutoLinkManager: Error saat startup auto-sync', err.message);
+          });
+        }, 12000);
+      });
+    }
+
     // 1. Channel Baru Dibuat di Server Sumber ("menambahkan secara otomatis")
     client.on('channelCreate', async (channel) => {
       try {
-        if (channel.type !== 'GUILD_TEXT' && channel.type !== 0) return;
+        if (!isSourceMirrorableChannel(channel)) return;
         const guildId = channel.guild?.id;
         const parentId = channel.parentId || channel.parent_id;
         if (!guildId || !parentId) return;
@@ -150,7 +193,7 @@ class AutoLinkManager {
     // 2. Channel Diupdate / Direname / Dipindahkan ("jika ada channel yang tidak sama namanya")
     client.on('channelUpdate', async (oldChannel, newChannel) => {
       try {
-        if (newChannel.type !== 'GUILD_TEXT' && newChannel.type !== 0) return;
+        if (!isSourceMirrorableChannel(newChannel)) return;
         const guildId = newChannel.guild?.id;
         const oldParentId = oldChannel.parentId || oldChannel.parent_id;
         const newParentId = newChannel.parentId || newChannel.parent_id;
@@ -306,9 +349,9 @@ class AutoLinkManager {
     const categoryChannel = guild.channels.cache.get(catId);
     const categoryName = categoryChannel?.name || 'Unnamed Category';
 
-    // Filter semua text channel di bawah kategori ini
+    // Filter semua channel teks / announcement (📢) / forum di bawah kategori ini
     const textChannels = guild.channels.cache
-      .filter(c => (c.parentId === catId || c.parent_id === catId) && (c.type === 'GUILD_TEXT' || c.type === 0))
+      .filter(c => String(c.parentId || c.parent_id) === catId && isSourceMirrorableChannel(c))
       .sort((a, b) => (a.position || 0) - (b.position || 0))
       .map(c => {
         const existing = channelStore.find(c.id);
@@ -390,7 +433,7 @@ class AutoLinkManager {
 
     // 3. Smart Pairing untuk channel yang sudah ada di kategori target (Chat History Aman!)
     const destCatChannels = targetExistingChannels
-      .filter(c => (c.type === 0 || c.type === 'GUILD_TEXT') && String(c.parent_id || c.parentId) === String(targetCatId))
+      .filter(c => isTargetTextChannel(c) && String(c.parent_id || c.parentId) === String(targetCatId))
       .sort((a, b) => (a.position || 0) - (b.position || 0));
 
     const matchedDestMap = new Map(); // srcId -> destChan
@@ -663,7 +706,7 @@ class AutoLinkManager {
     }
 
     const destCatChannels = targetCatId 
-      ? destGuildChannels.filter(c => (c.type === 0 || c.type === 'GUILD_TEXT') && String(c.parent_id || c.parentId) === String(targetCatId)).sort((a, b) => (a.position || 0) - (b.position || 0))
+      ? destGuildChannels.filter(c => isTargetTextChannel(c) && String(c.parent_id || c.parentId) === String(targetCatId)).sort((a, b) => (a.position || 0) - (b.position || 0))
       : [];
 
     const storedCategoryChannels = channelStore.getByCategory(finalCategoryName);
@@ -1230,7 +1273,7 @@ class AutoLinkManager {
         }
         if (!dest) {
           dest = destGuildChannels.find(d => 
-            d.type === 0 && d.name.toLowerCase().trim().replace(/\s+/g, '-') === ch.name.toLowerCase().trim().replace(/\s+/g, '-')
+            isTargetTextChannel(d) && d.name.toLowerCase().trim().replace(/\s+/g, '-') === ch.name.toLowerCase().trim().replace(/\s+/g, '-')
           );
         }
 
@@ -1326,7 +1369,7 @@ class AutoLinkManager {
         const destChannels = await discordBotPool.getGuildChannels(rule.targetGuildId);
         const oldNorm = oldChan.name.toLowerCase().replace(/\s+/g, '-');
         const match = destChannels.find(d => 
-          d.type === 0 && 
+          isTargetTextChannel(d) && 
           String(d.parent_id) === String(rule.targetCategoryId) && 
           d.name.toLowerCase().replace(/\s+/g, '-') === oldNorm
         );
@@ -1374,7 +1417,7 @@ class AutoLinkManager {
         const destChannels = await discordBotPool.getGuildChannels(rule.targetGuildId);
         const nameNorm = channel.name.toLowerCase().replace(/\s+/g, '-');
         const match = destChannels.find(d => 
-          d.type === 0 && 
+          isTargetTextChannel(d) && 
           String(d.parent_id) === String(rule.targetCategoryId) && 
           d.name.toLowerCase().replace(/\s+/g, '-') === nameNorm
         );
@@ -1403,6 +1446,43 @@ class AutoLinkManager {
     } catch (err) {
       logger.error(`AutoLinkManager: Gagal auto-reduce channel #${channel.name}`, err.message);
       this._notify('error', `⚠️ Gagal auto-reduce untuk #${channel.name}: ${err.message}`);
+    }
+  }
+
+  /**
+   * Auto-heal saat startup untuk seluruh aturan autoSync aktif:
+   * Hanya menambahkan channel yang belum termapping (misal channel Announcement 📢 atau channel baru saat bot mati)
+   * dan memperbaiki webhook kosong tanpa menghapus/mengarsipkan channel lama.
+   */
+  async syncMissingOnStartup() {
+    const activeRules = this.rules.filter(r => r.autoSync !== false);
+    if (activeRules.length === 0 || discordBotPool.size === 0) return;
+
+    logger.info(`AutoLinkManager: Memeriksa ${activeRules.length} kategori Auto-Sync untuk channel baru / Announcement yang belum termapping...`);
+    for (const rule of activeRules) {
+      try {
+        const diff = await this.compareCategory({
+          sourceGuildId: rule.sourceGuildId,
+          sourceCategoryId: rule.sourceCategoryId,
+          targetGuildId: rule.targetGuildId,
+          targetCategoryId: rule.targetCategoryId || null,
+          categoryName: rule.categoryName || '',
+        });
+        if (diff.toAdd.length > 0 || diff.toRepairWebhook.length > 0) {
+          logger.info(`AutoLinkManager: Menemukan ${diff.toAdd.length} channel kurang & ${diff.toRepairWebhook.length} webhook kosong di kategori "${rule.categoryName}". Menambahkan otomatis...`);
+          await this.executeReconcile({
+            sourceGuildId: rule.sourceGuildId,
+            sourceCategoryId: rule.sourceCategoryId,
+            targetGuildId: rule.targetGuildId,
+            targetCategoryId: rule.targetCategoryId || null,
+            categoryName: rule.categoryName || '',
+            options: { rename: false, add: true, remove: false, repairWebhook: true, removeAction: 'ignore', position: true },
+            autoSync: true,
+          });
+        }
+      } catch (err) {
+        logger.warn(`AutoLinkManager: Lewati startup check kategori "${rule.categoryName}": ${err.message}`);
+      }
     }
   }
 
@@ -1440,4 +1520,7 @@ class AutoLinkManager {
   }
 }
 
-module.exports = new AutoLinkManager();
+const instance = new AutoLinkManager();
+instance.isSourceMirrorableChannel = isSourceMirrorableChannel;
+instance.isTargetTextChannel = isTargetTextChannel;
+module.exports = instance;

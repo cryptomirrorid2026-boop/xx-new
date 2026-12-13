@@ -24,10 +24,48 @@ const logger = require('./logger');
 
 const CHANNELS_FILE = path.join(__dirname, '..', 'data', 'tg-to-dc-channels.json');
 
+/**
+ * Normalisasi input TG Chat ID (trim spasi, dukung format link t.me/c/xxxx/yy)
+ */
+function normalizeTgChatId(raw) {
+  let s = String(raw || '').trim();
+  const linkMatch = s.match(/t\.me\/c\/(\d+)/i);
+  if (linkMatch) {
+    return `-100${linkMatch[1]}`;
+  }
+  return s.replace(/\s+/g, '');
+}
+
+/**
+ * Ambil digit inti Chat ID tanpa prefix -100 atau -
+ * Memastikan tetap cocok baik PeerChannel (-100xxx), PeerChat (-xxx), atau angka polos (xxx)
+ */
+function extractBareTgId(raw) {
+  const s = normalizeTgChatId(raw);
+  if (/^-100\d+$/.test(s) && s.length > 4) return s.slice(4);
+  if (/^-\d+$/.test(s) && s.length > 1) return s.slice(1);
+  return s;
+}
+
+/**
+ * Normalisasi input Topic / Thread ID Telegram
+ */
+function normalizeTgThreadId(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const m = s.match(/(\d+)/);
+  if (!m) return null;
+  const num = m[1];
+  return num === '0' ? null : num;
+}
+
 class TgToDiscordStore {
   constructor() {
     this.channels  = [];
     this._map      = null; // Map: `${tgChatId}:${tgThreadId||''}` → channel config
+    this._bareMap  = null; // Map: `${bareChatId}:${tgThreadId||''}` → channel config
+    this._threadsByBareChat = new Map(); // Map: bareChatId → Set<tgThreadId>
     this._watcher  = null;
     this._debounce = null;
     this._ensureDir();
@@ -47,11 +85,11 @@ class TgToDiscordStore {
         const raw = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf-8'));
         if (Array.isArray(raw)) {
           this.channels = raw.map(ch => ({
-            name:         ch.name         || `tg-channel-${Date.now()}`,
-            tgChatId:     String(ch.tgChatId),
-            tgThreadId:   ch.tgThreadId   ? String(ch.tgThreadId) : null,
-            botKey:       String(ch.botKey || '1'),
-            dcWebhookUrl: ch.dcWebhookUrl || '',
+            name:         String(ch.name || `tg-channel-${Date.now()}`).trim(),
+            tgChatId:     normalizeTgChatId(ch.tgChatId),
+            tgThreadId:   normalizeTgThreadId(ch.tgThreadId),
+            botKey:       String(ch.botKey || '1').trim(),
+            dcWebhookUrl: String(ch.dcWebhookUrl || '').trim(),
             autoPingText: ch.autoPingText || null,
             autoPingPosition: ch.autoPingPosition || 'bottom',
             channelTag:   ch.channelTag !== undefined ? !!ch.channelTag : false,
@@ -81,13 +119,30 @@ class TgToDiscordStore {
   /** Rebuild lookup Map dari array channels */
   _rebuildMap() {
     this._map = new Map();
+    this._bareMap = new Map();
+    this._threadsByBareChat = new Map();
+
     for (const ch of this.channels) {
       if (!ch.dcWebhookUrl) continue;
+      const chatId = normalizeTgChatId(ch.tgChatId);
+      const bareId = extractBareTgId(chatId);
+      const threadId = normalizeTgThreadId(ch.tgThreadId);
+
       // Key: chatId saja (jika tidak ada threadId) ATAU chatId:threadId
-      const key = ch.tgThreadId
-        ? `${ch.tgChatId}:${ch.tgThreadId}`
-        : String(ch.tgChatId);
+      const key = threadId ? `${chatId}:${threadId}` : chatId;
+      const bareKey = threadId ? `${bareId}:${threadId}` : bareId;
+
       this._map.set(key, ch);
+      if (!this._bareMap.has(bareKey)) {
+        this._bareMap.set(bareKey, ch);
+      }
+
+      if (threadId && bareId) {
+        if (!this._threadsByBareChat.has(bareId)) {
+          this._threadsByBareChat.set(bareId, new Set());
+        }
+        this._threadsByBareChat.get(bareId).add(threadId);
+      }
     }
   }
 
@@ -95,24 +150,65 @@ class TgToDiscordStore {
 
   /**
    * Cari config berdasarkan TG Chat ID dan Thread ID (opsional).
-   * Prioritas: exact match (chatId+threadId) → catch-all (chatId tanpa thread)
+   * Prioritas: exact match (chatId+threadId) → bare ID match → General topic (1) → catch-all (chatId tanpa thread)
+   * Jika isNonForum=true (grup biasa / channel broadcast yang TIDAK punya fitur Topic, tetapi user terlanjur
+   * mengisi angka message ID di kolom Topic saat copy link t.me/c/xxx/27), fallback ke mapping chat tersebut.
    */
-  findByTgChat(tgChatId, tgThreadId = null) {
-    const chatStr = String(tgChatId);
-    if (tgThreadId) {
-      const exact = this._map?.get(`${chatStr}:${String(tgThreadId)}`);
+  findByTgChat(tgChatId, tgThreadId = null, opts = {}) {
+    const chatStr = normalizeTgChatId(tgChatId);
+    const bareStr = extractBareTgId(chatStr);
+    const threadStr = opts.isNonForum ? null : normalizeTgThreadId(tgThreadId);
+
+    if (threadStr) {
+      const exact = this._map?.get(`${chatStr}:${threadStr}`) || this._bareMap?.get(`${bareStr}:${threadStr}`);
       if (exact) return exact;
     } else {
       // Pesan di topic General (tanpa replyTo) dapat cocok jika mapping diisi thread "1"
-      const general = this._map?.get(`${chatStr}:1`);
+      const general = this._map?.get(`${chatStr}:1`) || this._bareMap?.get(`${bareStr}:1`);
       if (general) return general;
     }
-    return this._map?.get(chatStr) || null;
+
+    const catchAll = this._map?.get(chatStr) || this._bareMap?.get(bareStr) || null;
+    if (catchAll) return catchAll;
+
+    // Fallback aman KHUSUS grup non-forum yang hanya punya 1 mapping tetapi kolom Topic terisi tidak sengaja
+    if (opts.isNonForum) {
+      const allForChat = this.findAllByChat(chatStr).filter(c => !!c.dcWebhookUrl);
+      if (allForChat.length === 1) return allForChat[0];
+    }
+
+    return null;
   }
 
-  /** Cek apakah tgChatId ada dalam mapping */
+  /** Cek apakah tgChatId ada dalam mapping (mendukung pencocokan bare ID) */
   hasChat(tgChatId) {
-    return this.channels.some(c => c.tgChatId === String(tgChatId) && !!c.dcWebhookUrl);
+    const chatStr = normalizeTgChatId(tgChatId);
+    const bareStr = extractBareTgId(chatStr);
+    return this.channels.some(c => {
+      if (!c.dcWebhookUrl) return false;
+      return c.tgChatId === chatStr || extractBareTgId(c.tgChatId) === bareStr;
+    });
+  }
+
+  /** Cek apakah threadId tertentu terdaftar untuk tgChatId ini */
+  hasThreadMapping(tgChatId, tgThreadId) {
+    const bareStr = extractBareTgId(tgChatId);
+    const threadStr = normalizeTgThreadId(tgThreadId);
+    if (!bareStr || !threadStr) return false;
+    return this._threadsByBareChat.get(bareStr)?.has(threadStr) || false;
+  }
+
+  /** Ambil daftar unik chat Telegram yang sedang dimapping */
+  getUniqueChats() {
+    const seen = new Map();
+    for (const ch of this.channels) {
+      if (!ch.dcWebhookUrl || !ch.tgChatId) continue;
+      const bare = extractBareTgId(ch.tgChatId);
+      if (bare && !seen.has(bare)) {
+        seen.set(bare, { tgChatId: ch.tgChatId, bareId: bare, name: ch.name });
+      }
+    }
+    return Array.from(seen.values());
   }
 
   // ─── Publik: CRUD ─────────────────────────────────────────────────────────────
@@ -127,11 +223,11 @@ class TgToDiscordStore {
       return null;
     }
     const ch = {
-      name:         channel.name         || `tg-ch-${this.channels.length + 1}`,
-      tgChatId:     String(channel.tgChatId),
-      tgThreadId:   channel.tgThreadId   ? String(channel.tgThreadId) : null,
-      botKey:       String(channel.botKey || '1'),
-      dcWebhookUrl: channel.dcWebhookUrl,
+      name:         String(channel.name || `tg-ch-${this.channels.length + 1}`).trim(),
+      tgChatId:     normalizeTgChatId(channel.tgChatId),
+      tgThreadId:   normalizeTgThreadId(channel.tgThreadId),
+      botKey:       String(channel.botKey || '1').trim(),
+      dcWebhookUrl: String(channel.dcWebhookUrl).trim(),
       autoPingText: channel.autoPingText || null,
       autoPingPosition: channel.autoPingPosition || 'bottom',
       channelTag:   channel.channelTag !== undefined ? !!channel.channelTag : false,
@@ -139,7 +235,8 @@ class TgToDiscordStore {
     };
     // Cari existing (match by tgChatId + tgThreadId)
     const idx = this.channels.findIndex(c =>
-      c.tgChatId === ch.tgChatId && (c.tgThreadId || null) === (ch.tgThreadId || null)
+      (c.tgChatId === ch.tgChatId || extractBareTgId(c.tgChatId) === extractBareTgId(ch.tgChatId)) &&
+      (c.tgThreadId || null) === (ch.tgThreadId || null)
     );
     if (idx >= 0) {
       this.channels[idx] = ch;
@@ -148,7 +245,7 @@ class TgToDiscordStore {
     }
     this._save();
     this._rebuildMap();
-    logger.info(`tgToDiscordStore: mapping [${ch.name}] TG:${ch.tgChatId} → DC Webhook ditambahkan`);
+    logger.info(`tgToDiscordStore: mapping [${ch.name}] TG:${ch.tgChatId}${ch.tgThreadId ? ` (Topic:${ch.tgThreadId})` : ''} → DC Webhook ditambahkan`);
     return ch;
   }
 
@@ -159,9 +256,12 @@ class TgToDiscordStore {
    */
   remove(tgChatId, tgThreadId = null) {
     const before = this.channels.length;
+    const normChat = normalizeTgChatId(tgChatId);
+    const bareChat = extractBareTgId(normChat);
+    const normThread = normalizeTgThreadId(tgThreadId);
     this.channels = this.channels.filter(c => {
-      if (c.tgChatId !== String(tgChatId)) return true;
-      if (tgThreadId && c.tgThreadId !== String(tgThreadId)) return true;
+      if (c.tgChatId !== normChat && extractBareTgId(c.tgChatId) !== bareChat) return true;
+      if (normThread && c.tgThreadId !== normThread) return true;
       return false;
     });
     if (this.channels.length < before) {
@@ -183,7 +283,9 @@ class TgToDiscordStore {
 
   /** Cari channel by tgChatId (array, bisa banyak thread) */
   findAllByChat(tgChatId) {
-    return this.channels.filter(c => c.tgChatId === String(tgChatId));
+    const normChat = normalizeTgChatId(tgChatId);
+    const bareChat = extractBareTgId(normChat);
+    return this.channels.filter(c => c.tgChatId === normChat || extractBareTgId(c.tgChatId) === bareChat);
   }
 
   /** Daftar semua channel */
@@ -217,4 +319,9 @@ class TgToDiscordStore {
   }
 }
 
-module.exports = new TgToDiscordStore();
+const storeInstance = new TgToDiscordStore();
+storeInstance.normalizeTgChatId = normalizeTgChatId;
+storeInstance.extractBareTgId = extractBareTgId;
+storeInstance.normalizeTgThreadId = normalizeTgThreadId;
+
+module.exports = storeInstance;

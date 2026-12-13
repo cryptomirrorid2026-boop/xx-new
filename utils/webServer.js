@@ -294,10 +294,10 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
 
   app.post('/api/tg2dc', (req, res) => {
     if (!tg2dcStore) return res.status(503).json({ error: 'TG→DC store tidak aktif' });
-    const { name, tgChatId, tgThreadId, botKey, dcWebhookUrl } = req.body;
+    const { name, tgChatId, tgThreadId, botKey, dcWebhookUrl, autoPingText, autoPingPosition, channelTag, ghostPing } = req.body;
     if (!tgChatId) return res.status(400).json({ error: 'tgChatId wajib diisi' });
     if (!dcWebhookUrl) return res.status(400).json({ error: 'dcWebhookUrl wajib diisi' });
-    const ch = tg2dcStore.add({ name, tgChatId, tgThreadId, botKey, dcWebhookUrl });
+    const ch = tg2dcStore.add({ name, tgChatId, tgThreadId, botKey, dcWebhookUrl, autoPingText, autoPingPosition, channelTag, ghostPing });
     if (!ch) return res.status(500).json({ error: 'Gagal menambah mapping' });
     pushEvent('info', `TG→DC mapping <b>${ch.name}</b> ditambahkan`);
     res.json({ success: true, channel: ch });
@@ -305,13 +305,25 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
 
   app.put('/api/tg2dc/:idx', (req, res) => {
     if (!tg2dcStore) return res.status(503).json({ error: 'TG→DC store tidak aktif' });
-    const { name, tgChatId, tgThreadId, botKey, dcWebhookUrl } = req.body;
-    // Hapus lama via index lalu tambah baru
+    const { name, tgChatId, tgThreadId, botKey, dcWebhookUrl, autoPingText, autoPingPosition, channelTag, ghostPing } = req.body;
+    // Pertahankan field lanjutan dari mapping lama jika tidak dikirim oleh form edit
     const idx = parseInt(req.params.idx);
     const list = tg2dcStore.list();
     if (idx < 0 || idx >= list.length) return res.status(404).json({ error: 'Index tidak valid' });
+    const prev = list[idx] || {};
     tg2dcStore.removeByIndex(idx);
-    const ch = tg2dcStore.add({ name, tgChatId, tgThreadId, botKey, dcWebhookUrl });
+    const ch = tg2dcStore.add({
+      ...prev,
+      name,
+      tgChatId,
+      tgThreadId,
+      botKey: botKey !== undefined ? botKey : prev.botKey,
+      dcWebhookUrl,
+      ...(autoPingText !== undefined ? { autoPingText } : {}),
+      ...(autoPingPosition !== undefined ? { autoPingPosition } : {}),
+      ...(channelTag !== undefined ? { channelTag } : {}),
+      ...(ghostPing !== undefined ? { ghostPing } : {}),
+    });
     pushEvent('info', `TG→DC mapping <b>${ch?.name}</b> diperbarui`);
     res.json({ success: true, channel: ch });
   });
@@ -324,23 +336,32 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     else res.status(404).json({ error: 'Index tidak valid' });
   });
 
+  app.get('/api/tg2dc/diagnose', async (_, res) => {
+    if (!tg2dcStore) return res.status(503).json({ error: 'TG→DC store tidak aktif' });
+    try {
+      const report = await tgToDiscordHandler.diagnoseMappings();
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post('/api/tg2dc/:idx/test', async (req, res) => {
     if (!tg2dcStore) return res.status(503).json({ error: 'TG→DC store tidak aktif' });
     const idx = parseInt(req.params.idx);
     const list = tg2dcStore.list();
     if (idx < 0 || idx >= list.length) return res.status(404).json({ error: 'Index tidak valid' });
     const ch = list[idx];
-    const axios = require('axios');
-    const testPayload = {
-      username: 'Test TG→DC Mirror',
-      content:  `🧪 **TEST MIRROR TG→DC**\n\n📌 Channel: **${ch.name}**\n✅ Jika Anda melihat ini, mirror TG→DC aktif!`,
-    };
     try {
-      await axios.post(ch.dcWebhookUrl, testPayload, { timeout: 10000 });
-      pushEvent('success', `TG→DC test OK → <b>${ch.name}</b>`);
-      res.json({ success: true });
+      const info = await tgToDiscordHandler.testMappingConnection(ch);
+      pushEvent('success', `TG→DC test end-to-end OK → <b>${ch.name}</b> (TG: ${info.chatTitle})`);
+      res.json({
+        success: true,
+        ...info,
+        message: `✅ Grup TG "${info.chatTitle}" terbaca & terkirim ke Discord!`,
+      });
     } catch (err) {
-      pushEvent('error', `TG→DC test gagal untuk <b>${ch.name}</b>: ${err.message?.substring(0,60)}`);
+      pushEvent('error', `TG→DC test gagal untuk <b>${ch.name}</b>: ${err.message?.substring(0, 120)}`);
       res.status(500).json({ error: err.message });
     }
   });
@@ -620,26 +641,64 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     else res.status(404).json({ error: 'Aturan tidak ditemukan' });
   });
 
-  // ── Test Message ────────────────────────────────────────────
+  // ── Test Message (Mendukung DC→TG maupun DC→DC Webhook) ─────
   app.post('/api/channels/:id/test', async (req, res) => {
     const ch = channelStore.find(req.params.id);
     if (!ch) return res.status(404).json({ error: 'Channel not found' });
 
-    const bot = tgManager.get(String(ch.botKey));
-    if (!bot) return res.status(400).json({ error: `Bot #${ch.botKey} not loaded` });
-
-    const text = req.body.message?.trim() || '🧪 <b>Test dari Nexus Mirror Bot!</b>\nKoneksi berhasil ✅';
-    const opts = { parse_mode: 'HTML' };
-    if (ch.threadId) opts.message_thread_id = parseInt(ch.threadId);
-
-    try {
-      await bot.sendMessage(ch.tgChatId, text, opts);
-      pushEvent('success', `Test message sent → <b>${ch.name}</b> (TG: ${ch.tgChatId})`);
-      res.json({ success: true });
-    } catch (err) {
-      pushEvent('error', `Test failed for <b>${ch.name}</b>: ${err.message?.substring(0,60)}`);
-      res.status(500).json({ error: err.message });
+    const hasTg = Boolean(ch.tgChatId && String(ch.tgChatId).trim());
+    const hasDc = Boolean(ch.dcWebhookUrl && String(ch.dcWebhookUrl).trim());
+    if (!hasTg && !hasDc) {
+      return res.status(400).json({ error: 'Channel belum memiliki Telegram Chat ID maupun Discord Webhook URL' });
     }
+
+    const errors = [];
+    const sentTargets = [];
+
+    if (hasTg) {
+      const bot = tgManager.get(String(ch.botKey));
+      if (!bot) {
+        errors.push(`Bot TG #${ch.botKey} not loaded`);
+      } else {
+        const text = req.body?.message?.trim() || '🧪 <b>Test dari Nexus Mirror Bot!</b>\nKoneksi berhasil ✅';
+        const opts = { parse_mode: 'HTML' };
+        if (ch.threadId) opts.message_thread_id = parseInt(ch.threadId);
+        try {
+          await bot.sendMessage(ch.tgChatId, text, opts);
+          sentTargets.push(`TG:${ch.tgChatId}`);
+        } catch (err) {
+          errors.push(`TG: ${err.message}`);
+        }
+      }
+    }
+
+    if (hasDc) {
+      try {
+        const axios = require('axios');
+        const cleanWh = String(ch.dcWebhookUrl).trim();
+        const testUrl = ch.dcThreadId
+          ? `${cleanWh}${cleanWh.includes('?') ? '&' : '?'}thread_id=${encodeURIComponent(ch.dcThreadId)}`
+          : cleanWh;
+        await axios.post(testUrl, {
+          username: 'Test DC→DC Mirror',
+          content: req.body?.message?.trim() || `🧪 **TEST MIRROR DC→DC**\n📌 Channel: **#${ch.name}**\n✅ Webhook terhubung dengan baik!`,
+        }, { timeout: 15000 });
+        sentTargets.push('DC Webhook');
+      } catch (err) {
+        errors.push(`DC Webhook: ${err.response?.data ? JSON.stringify(err.response.data) : err.message}`);
+      }
+    }
+
+    if (sentTargets.length > 0 && errors.length === 0) {
+      pushEvent('success', `Test message sent → <b>${ch.name}</b> (${sentTargets.join(' + ')})`);
+      return res.json({ success: true, targets: sentTargets });
+    }
+    if (sentTargets.length > 0) {
+      pushEvent('warning', `Test partial → <b>${ch.name}</b> (${sentTargets.join(', ')} OK; Gagal: ${errors.join('; ')})`);
+      return res.json({ success: true, targets: sentTargets, warnings: errors });
+    }
+    pushEvent('error', `Test failed for <b>${ch.name}</b>: ${errors.join('; ').substring(0, 100)}`);
+    return res.status(500).json({ error: errors.join('; ') });
   });
 
   // ── Mute / Unmute ────────────────────────────────────────────
@@ -697,7 +756,11 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     if (adminBotKey !== undefined) updates['ADMIN_BOT_KEY'] = adminBotKey;
     if (blockedUserIds !== undefined) updates['BLOCKED_USER_IDS'] = blockedUserIds;
     
-    if (forwardBotMessages !== undefined) updates['FORWARD_BOT_MESSAGES'] = forwardBotMessages ? 'true' : 'false';
+    if (forwardBotMessages !== undefined) {
+      const val = forwardBotMessages ? 'true' : 'false';
+      updates['FORWARD_BOT_MESSAGES'] = val;
+      updates['TG_TO_DC_FORWARD_BOT_MESSAGES'] = val;
+    }
     if (forwardEdits !== undefined) updates['FORWARD_EDITS'] = forwardEdits ? 'true' : 'false';
     if (showChannelName !== undefined) updates['SHOW_CHANNEL_NAME'] = showChannelName ? 'true' : 'false';
     if (showServerName !== undefined) updates['SHOW_SERVER_NAME'] = showServerName ? 'true' : 'false';
@@ -711,8 +774,29 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     if (rateLimitDelay !== undefined) updates['RATE_LIMIT_DELAY'] = rateLimitDelay;
     if (healthPort !== undefined) updates['HEALTH_PORT'] = healthPort;
 
+    const prevSession = (envManager.readEnv().TG_USER_SESSIONS || process.env.TG_USER_SESSIONS || '').trim();
     updates._deleteMissingTelegramBots = true;
     envManager.updateEnv(updates);
+
+    // Sinkronkan juga ke process.env agar perubahan kredensial/flag TG→DC langsung terbaca di memori
+    if (tgApiId !== undefined) process.env.TG_API_ID = String(tgApiId);
+    if (tgApiHash !== undefined) process.env.TG_API_HASH = String(tgApiHash);
+    if (tgUserSession !== undefined) process.env.TG_USER_SESSIONS = String(tgUserSession);
+    if (forwardBotMessages !== undefined) {
+      process.env.FORWARD_BOT_MESSAGES = forwardBotMessages ? 'true' : 'false';
+      process.env.TG_TO_DC_FORWARD_BOT_MESSAGES = forwardBotMessages ? 'true' : 'false';
+    }
+
+    // Jika TG_USER_SESSIONS berubah ke session baru, hot-reload userbot otomatis tanpa harus tunggu restart manual
+    if (tgUserSession !== undefined && String(tgUserSession).trim() && String(tgUserSession).trim() !== prevSession) {
+      tgToDiscordHandler.registerTgToDiscordHandlers(null, {
+        enabled: process.env.TG_TO_DC_ENABLED !== 'false',
+        forwardBotMessages: process.env.TG_TO_DC_FORWARD_BOT_MESSAGES !== 'false',
+      }).catch(err => {
+        logger.error('TG→DC hot-reload gagal', err.message?.substring(0, 80));
+      });
+    }
+
     pushEvent('info', 'Configuration updated via dashboard — restart required');
     res.json({ success: true, message: 'Config updated. Please restart the bot.' });
   });
@@ -1447,19 +1531,26 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   app.post('/api/restart', (_, res) => {
     res.json({ success: true });
     pushEvent('warning', 'Bot restarting via dashboard...');
-    
-    // Coba trigger PM2 restart dengan --update-env jika berjalan dengan PM2
+    try { process.emit('mirror_cleanup_tunnel'); } catch (_) {}
+
+    // Coba trigger PM2 restart HANYA untuk proses bot ini (jangan 'pm2 restart all' agar project lain aman!)
     try {
       const { exec } = require('child_process');
       if (process.env.pm_id !== undefined || process.env.PM2_HOME) {
-        logger.info('Memicu PM2 restart dengan --update-env...');
-        exec('pm2 restart all --update-env', (err) => {
-          if (err) {
-            logger.warn('Gagal exec pm2 restart, fallback ke process.exit:', err.message);
-            const exitCode = (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER) ? 1 : 0;
-            process.exit(exitCode);
-          }
-        });
+        const rawTarget = process.env.pm_id !== undefined
+          ? String(process.env.pm_id)
+          : (process.env.PM2_APP_NAME || 'discord-to-telegram-mirror');
+        const safeTarget = /^[a-zA-Z0-9_.-]+$/.test(rawTarget) ? rawTarget : 'discord-to-telegram-mirror';
+        logger.info(`Memicu PM2 restart untuk proses '${safeTarget}' dengan --update-env...`);
+        setTimeout(() => {
+          exec(`pm2 restart "${safeTarget}" --update-env`, (err) => {
+            if (err) {
+              logger.warn('Gagal exec pm2 restart, fallback ke process.exit:', err.message);
+              const exitCode = (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER) ? 1 : 0;
+              process.exit(exitCode);
+            }
+          });
+        }, 300);
         return;
       }
     } catch (_) {}
