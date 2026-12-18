@@ -31,6 +31,7 @@ const botBlasterManager = require('./botBlasterManager');
 const historyForwardManager = require('./historyForwardManager');
 const tgUserbotRegistry = require('./tgUserbotRegistry');
 const tgToDiscordHandler = require('../handlers/tgToDiscordHandler');
+const mappingBackupManager = require('./mappingBackupManager');
 const instanceLock      = require('./instanceLock');
 const { restartSelf }   = require('./selfRestart');
 let activeServer = null;
@@ -134,7 +135,7 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   }
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: '10mb' }));
   app.use(express.static(path.join(__dirname, '..', 'public')));
   // Serve avatar profil Telegram yang di-download oleh TG→DC userbot
   const avatarDir = path.join(__dirname, '..', 'data', 'avatars');
@@ -308,6 +309,55 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
 
   // ── Channels CRUD ───────────────────────────────────────────
   app.get('/api/channels', (_, res) => res.json(channelStore.list()));
+
+  // ── Unified Mapping Backup (Export / Import / Send to Telegram) ──
+  app.get('/api/mappings/export', (_, res) => {
+    try {
+      const payload = mappingBackupManager.buildBackupPayload({ channelStore, tg2dcStore, autoLinkManager });
+      const filename = mappingBackupManager.buildBackupFilename();
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(JSON.stringify(payload, null, 2));
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/mappings/send-telegram', async (_, res) => {
+    try {
+      const result = await mappingBackupManager.sendBackupToTelegram({
+        tgManager,
+        channelStore,
+        tg2dcStore,
+        autoLinkManager,
+      });
+      pushEvent('success', `📦 File mapping <b>${result.filename}</b> (${result.counts.channels} DC + ${result.counts.tg2dc} TG→DC) dikirim ke Telegram Admin!`);
+      res.json({ success: true, ...result });
+    } catch (err) {
+      pushEvent('error', `Gagal kirim file mapping ke Telegram: ${err.message}`);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/mappings/import', (req, res) => {
+    try {
+      const mode = req.query.mode === 'replace' || req.body?.mode === 'replace' ? 'replace' : 'merge';
+      const rawData = req.body && req.body.data !== undefined ? req.body.data : req.body;
+      const summary = mappingBackupManager.importBackupData(rawData, {
+        mode,
+        channelStore,
+        tg2dcStore,
+        autoLinkManager,
+      });
+      const chCount = summary.channels ? `${summary.channels.added} baru/${summary.channels.updated} upd` : '0';
+      const tgCount = summary.tg2dc ? `${summary.tg2dc.added} baru/${summary.tg2dc.updated} upd` : '0';
+      pushEvent('success', `📥 Import mapping selesai (${mode}): DC=${chCount}, TG→DC=${tgCount}`);
+      res.json({ success: true, summary });
+    } catch (err) {
+      pushEvent('error', `Import mapping gagal: ${err.message}`);
+      res.status(400).json({ error: err.message });
+    }
+  });
 
   // ── TG→DC Channels CRUD ──────────────────────────────────────────────
   app.get('/api/tg2dc/status', (_, res) => {

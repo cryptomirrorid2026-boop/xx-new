@@ -19,8 +19,10 @@ const messageStore      = require('../utils/messageStore');
 const forwardQueue      = require('../utils/forwardQueue');
 const logger            = require('../utils/logger');
 const os                = require('os');
-const mappingStore      = require('../utils/mappingStore');
-const botBlasterManager = require('../utils/botBlasterManager');
+const mappingStore         = require('../utils/mappingStore');
+const botBlasterManager    = require('../utils/botBlasterManager');
+const autoLinkManager      = require('../utils/autoLinkManager');
+const mappingBackupManager = require('../utils/mappingBackupManager');
 
 /**
  * Format angka dengan pemisah ribuan
@@ -113,11 +115,28 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
     return fromAdmin && isPrivate;
   }
 
-  // ─── Helper: kirim reply ke admin via DM ───────────────────────────────────
+  // ─── Helper: kirim reply ke admin via DM (auto-split > 3800 karakter) ────
   function reply(chatId, text) {
-    pollingBot.sendMessage(chatId, text, { parse_mode: 'HTML' }).catch(() => {
-      pollingBot.sendMessage(chatId, text).catch(() => {});
-    });
+    const str = String(text || '');
+    const chunks = [];
+    let rest = str;
+    while (rest.length > 3800) {
+      let cut = rest.lastIndexOf('\n\n', 3800);
+      if (cut < 1500) cut = rest.lastIndexOf('\n', 3800);
+      if (cut < 1500) cut = 3800;
+      chunks.push(rest.slice(0, cut));
+      rest = rest.slice(cut).replace(/^\n+/, '');
+    }
+    if (rest) chunks.push(rest);
+
+    chunks.reduce((chain, chunk) => chain.then(() =>
+      pollingBot.sendMessage(chatId, chunk, { parse_mode: 'HTML' }).catch((err) => {
+        logger.warn('Telegram reply HTML gagal, fallback plain text:', err?.message?.substring(0, 80) || err);
+        return pollingBot.sendMessage(chatId, chunk).catch((err2) => {
+          logger.warn('Telegram reply gagal terkirim:', err2?.message?.substring(0, 80) || err2);
+        });
+      })
+    ), Promise.resolve());
   }
 
   // ─── Tangkap SEMUA pesan — abaikan diam-diam jika bukan admin DM ───────────
@@ -235,36 +254,106 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
     reply(msg.chat.id, `🚫 <b>Blok List (${list.length} user)</b>\n\n${listText}`);
   });
 
-  // ─── /mapping ───────────────────────────────────────────────────────────────
-  pollingBot.onText(/^\/mapping/, (msg) => {
+  // ─── /mapping (langsung kirim file JSON berisi SEMUA mapping) ──────────────
+  pollingBot.onText(/^\/(?:mapping|exportmap|backupmap|export)(?:\s|$)/i, async (msg) => {
     if (!isAdminDM(msg)) return;
 
-    if (channelMap.size === 0) {
+    const totalDc = channelStore ? channelStore.size : channelMap.size;
+    const totalTg = tg2dcStore ? tg2dcStore.size : 0;
+    const totalRules = autoLinkManager && typeof autoLinkManager.listRules === 'function'
+      ? autoLinkManager.listRules().length
+      : 0;
+
+    if (totalDc === 0 && totalTg === 0 && totalRules === 0) {
       reply(msg.chat.id, `📌 <b>Channel Mapping</b>\n\nTidak ada mapping aktif.`);
       return;
     }
 
-    const lines = [];
-    let i = 1;
-    for (const [dcId, { tgChatId, botKey, tgThreadId, name }] of channelMap) {
-      const threadLog = tgThreadId ? `\n   📢 Topic: <code>${tgThreadId}</code>` : '';
-      const label     = name ? ` — <b>${name}</b>` : '';
-      lines.push(
-        `${i}.${label}\n` +
-        `   DC: <code>${dcId}</code>\n` +
-        `   TG: <code>${tgChatId}</code>${threadLog} (Bot #${botKey})`
-      );
-      i++;
+    try {
+      await mappingBackupManager.sendBackupToTelegram({
+        bot: pollingBot,
+        chatId: msg.chat.id,
+        channelStore,
+        tg2dcStore,
+        autoLinkManager,
+      });
+      logger.bot('Admin request: /mapping (file backup semua mapping dikirim)');
+    } catch (err) {
+      reply(msg.chat.id, `❌ <b>Gagal mengirim file mapping:</b>\n<code>${err.message}</code>`);
+      logger.warn('Admin /mapping gagal kirim file:', err.message);
+    }
+  });
+
+  // ─── Helper import dokumen mapping dari Telegram ────────────────────────────
+  async function handleMappingDocumentImport(chatId, doc, mode = 'merge') {
+    if (!doc || !doc.file_id) return;
+    if (doc.file_size && doc.file_size > 10 * 1024 * 1024) {
+      reply(chatId, `❌ Ukuran file terlalu besar (maks 10 MB).`);
+      return;
     }
 
-    reply(msg.chat.id,
-      `📌 <b>Channel Mapping (${channelMap.size} aktif)</b>\n\n${lines.join('\n\n')}`
-    );
-    logger.bot('Admin request: /mapping');
+    const fileName = doc.file_name || 'mappings.json';
+    await reply(chatId, `⏳ <b>Memproses import mapping...</b>\n📄 <code>${fileName}</code> (mode: <b>${mode}</b>)`);
+
+    try {
+      const buf = await mappingBackupManager.downloadTelegramDocument(pollingBot, doc.file_id);
+      const summary = mappingBackupManager.importBackupData(buf, {
+        mode,
+        channelStore,
+        tg2dcStore,
+        autoLinkManager,
+      });
+      reply(chatId, mappingBackupManager.formatImportSummary(summary, fileName));
+      logger.success(`Admin import mapping (${mode}) dari ${fileName} berhasil!`);
+    } catch (err) {
+      reply(chatId, `❌ <b>Gagal import mapping:</b>\n<code>${err.message}</code>`);
+      logger.warn('Admin import mapping gagal:', err.message);
+    }
+  }
+
+  // ─── /importmap [replace] (via reply ke file .json) ────────────────────────
+  pollingBot.onText(/^\/importmap(?:\s+(replace|merge))?$/i, async (msg, match) => {
+    if (!isAdminDM(msg)) return;
+    const mode = (match[1] || 'merge').toLowerCase() === 'replace' ? 'replace' : 'merge';
+    const doc = msg.reply_to_message?.document || msg.document;
+    if (!doc) {
+      reply(msg.chat.id, [
+        `📥 <b>IMPORT MAPPING DARI FILE TELEGRAM</b>`,
+        ``,
+        `<b>Cara pakai:</b>`,
+        `1. Kirim file <code>mirror-mappings-*.json</code> (atau <code>channels.json</code> / <code>tg-to-dc-channels.json</code>) ke DM bot ini.`,
+        `2. Isi caption dengan:`,
+        `   • <code>/importmap</code> — gabung & update mapping (aman)`,
+        `   • <code>/importmap replace</code> — ganti seluruh mapping lama`,
+        ``,
+        `💡 <i>Bisa juga balas (reply) file JSON yang sudah dikirim dengan <code>/importmap</code>.</i>`,
+      ].join('\n'));
+      return;
+    }
+    await handleMappingDocumentImport(msg.chat.id, doc, mode);
+  });
+
+  // ─── Listener upload dokumen .json langsung di DM admin ─────────────────────
+  pollingBot.on('document', async (msg) => {
+    if (!isAdminDM(msg)) return;
+    const doc = msg.document;
+    if (!doc) return;
+    const fileName = String(doc.file_name || '').toLowerCase();
+    const caption = String(msg.caption || '').trim();
+    const isJson = fileName.endsWith('.json') || doc.mime_type === 'application/json';
+    if (!isJson) return;
+
+    const cmdMatch = caption.match(/^\/importmap(?:\s+(replace|merge))?\s*$/i);
+    const isKnownBackupName = /^(?:mirror-mappings|channels|tg-to-dc-channels|nexus-config)/i.test(fileName);
+
+    if (!cmdMatch && !isKnownBackupName) return;
+
+    const mode = (cmdMatch && (cmdMatch[1] || '').toLowerCase() === 'replace') ? 'replace' : 'merge';
+    await handleMappingDocumentImport(msg.chat.id, doc, mode);
   });
 
   // ─── /channels ───────────────────────────────────────────────────────────────
-  pollingBot.onText(/^\/channels/, (msg) => {
+  pollingBot.onText(/^\/channels/, async (msg) => {
     if (!isAdminDM(msg)) return;
 
     const list = channelStore ? channelStore.list() : [];
@@ -275,7 +364,7 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       return;
     }
 
-    const lines = list.map((ch, i) => {
+    const lines = list.map((ch) => {
       const thread = ch.threadId ? `\n   📢 Thread: <code>${ch.threadId}</code>` : '';
       const active = channelMap.has(ch.discordId) ? '✅' : '⚠️';
       return (
@@ -285,11 +374,27 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       );
     });
 
-    reply(msg.chat.id,
-      `📡 <b>Daftar Channel (${list.length})</b>\n\n` +
+    const fullText = `📡 <b>Daftar Channel (${list.length})</b>\n\n` +
       lines.join('\n\n') +
-      `\n\n➕ <code>/addch</code>  ➖ <code>/removech</code>`
-    );
+      `\n\n➕ <code>/addch</code>  ➖ <code>/removech</code>`;
+
+    if (fullText.length > 3800) {
+      try {
+        await mappingBackupManager.sendBackupToTelegram({
+          bot: pollingBot,
+          chatId: msg.chat.id,
+          channelStore,
+          tg2dcStore,
+          autoLinkManager,
+        });
+      } catch (err) {
+        reply(msg.chat.id, fullText);
+      }
+      logger.bot('Admin request: /channels (auto-sent as file)');
+      return;
+    }
+
+    reply(msg.chat.id, fullText);
     logger.bot('Admin request: /channels');
   });
 
@@ -464,7 +569,8 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       `🔸 /status - Pantau performa & uptime`,
       `🔸 /sysinfo - Cek beban server (RAM/CPU)`,
       `🔸 /channels - List semua channel mirror DC→TG`,
-      `🔸 /mapping - Cek link channel DC & TG`,
+      `🔸 /mapping - Kirim SEMUA mapping sebagai file JSON ke sini`,
+      `🔸 /importmap - Restore semua mapping dari file JSON (reply/caption)`,
       `🔸 /dlq - Status antrian pesan yang gagal`,
       ``,
       `🧪 <b>TEST & VERIFIKASI</b>`,

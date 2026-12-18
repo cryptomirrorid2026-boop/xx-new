@@ -2010,20 +2010,41 @@ document.getElementById('btn-save-watermark').addEventListener('click', async ()
     } catch { showToast('Connection error', 'error'); }
 });
 
-// ─── Export / Import Config ───────────────────────────────────
+// ─── Export / Import Mapping & Config ─────────────────────────
+document.getElementById('btn-send-mappings-tg')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-send-mappings-tg');
+    const origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<i class='bx bx-loader-alt bx-spin'></i><span>Mengirim...</span>`;
+    try {
+        const r = await fetch(`${API}/mappings/send-telegram`, { method: 'POST' });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.success) {
+            showToast(`File mapping terkirim ke Telegram! (${d.counts?.channels || 0} DC + ${d.counts?.tg2dc || 0} TG→DC)`, 'success');
+        } else {
+            showToast(d.error || 'Gagal mengirim file mapping ke Telegram', 'error');
+        }
+    } catch {
+        showToast('Connection error', 'error');
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+    }
+});
+
 document.getElementById('btn-export-config').addEventListener('click', async () => {
     try {
-        const [cfg, channels, wm] = await Promise.all([
-            fetch(`${API}/config`).then(r => r.json()),
-            fetch(`${API}/channels`).then(r => r.json()),
-            fetch(`${API}/watermark`).then(r => r.json())
-        ]);
-        const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), config: cfg, channels, watermark: wm }, null, 2)], { type: 'application/json' });
+        const r = await fetch(`${API}/mappings/export`);
+        if (!r.ok) throw new Error('Export gagal');
+        const blob = await r.blob();
+        const disp = r.headers.get('Content-Disposition') || '';
+        const match = disp.match(/filename="([^"]+)"/);
+        const filename = match ? match[1] : `mirror-mappings-${Date.now()}.json`;
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `nexus-config-${Date.now()}.json`;
+        a.download = filename;
         a.click();
-        showToast('Config exported!');
+        showToast(`Mapping exported: ${filename}`);
     } catch { showToast('Export failed', 'error'); }
 });
 
@@ -2033,18 +2054,36 @@ document.getElementById('import-file-input').addEventListener('change', async e 
     try {
         const text = await file.text();
         const data = JSON.parse(text);
-        if (!data.config && !data.channels) { showToast('Invalid config file', 'error'); return; }
+        const hasMappings = Array.isArray(data) || Array.isArray(data.channels) || Array.isArray(data.tg2dc) || Array.isArray(data.autolinkRules);
+        if (!hasMappings && !data.config) {
+            showToast('File JSON tidak berisi mapping / config yang valid', 'error');
+            return;
+        }
+        const parts = [];
         if (data.config) {
             await fetch(`${API}/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data.config) });
+            parts.push('config');
         }
-        if (data.channels && Array.isArray(data.channels)) {
-            for (const ch of data.channels) {
-                await fetch(`${API}/channels`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ch) });
-            }
+        if (hasMappings) {
+            const r = await fetch(`${API}/mappings/import`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode: 'merge', data }),
+            });
+            const res = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(res.error || 'Import mapping gagal');
+            const s = res.summary || {};
+            if (s.channels) parts.push(`${s.channels.added + s.channels.updated} channel DC`);
+            if (s.tg2dc) parts.push(`${s.tg2dc.added + s.tg2dc.updated} mapping TG→DC`);
+            if (s.autolinkRules) parts.push(`${s.autolinkRules.added + s.autolinkRules.updated} Auto-Link rule`);
         }
-        showToast(`Config imported! ${data.channels?.length || 0} channels restored.`);
-        loadConfig(); loadChannels();
-    } catch { showToast('Failed to import config', 'error'); }
+        showToast(`Import sukses! (${parts.join(', ')})`, 'success');
+        loadConfig();
+        loadChannels();
+        if (typeof loadTg2dcChannels === 'function') loadTg2dcChannels();
+    } catch (err) {
+        showToast(err.message || 'Failed to import file', 'error');
+    }
     e.target.value = '';
 });
 

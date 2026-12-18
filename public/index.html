@@ -143,12 +143,16 @@
                         <i class='bx bx-bolt-circle' id="topbar-ai-icon"></i>
                         <span id="topbar-ai-text">⚡ Mode Cepat (AI OFF)</span>
                     </button>
-                    <!-- Export / Import Buttons -->
-                    <button id="btn-export-config" class="btn-icon-text" title="Export Configuration">
+                    <!-- Export / Import / Send to Telegram Buttons -->
+                    <button id="btn-send-mappings-tg" class="btn-icon-text" title="Kirim semua mapping channel sebagai file JSON ke DM Telegram Admin (aman tanpa token)">
+                        <i class='bx bxl-telegram'></i>
+                        <span>Kirim ke TG</span>
+                    </button>
+                    <button id="btn-export-config" class="btn-icon-text" title="Export Semua Mapping Channel (JSON)">
                         <i class='bx bx-download'></i>
                         <span>Export</span>
                     </button>
-                    <label id="btn-import-config" class="btn-icon-text" title="Import Configuration" style="cursor:pointer;">
+                    <label id="btn-import-config" class="btn-icon-text" title="Import Mapping Channel / Config (JSON)" style="cursor:pointer;">
                         <i class='bx bx-upload'></i>
                         <span>Import</span>
                         <input type="file" id="import-file-input" accept=".json" style="display:none">

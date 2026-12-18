@@ -1496,6 +1496,42 @@ class AutoLinkManager {
   }
 
   /**
+   * Import aturan auto-link kategori sekaligus (merge atau replace)
+   */
+  importRules(items = [], mode = 'merge') {
+    const valid = Array.isArray(items)
+      ? items.filter(r => r && r.sourceCategoryId && r.targetGuildId)
+      : [];
+    const keyOf = (r) => `${String(r.sourceGuildId || '')}:${String(r.sourceCategoryId)}:${String(r.targetGuildId)}`;
+    let added = 0;
+    let updated = 0;
+
+    if (mode === 'replace') {
+      const dedup = new Map();
+      valid.forEach(r => dedup.set(keyOf(r), r));
+      this.rules = Array.from(dedup.values());
+      added = this.rules.length;
+    } else {
+      const idxByKey = new Map(this.rules.map((r, idx) => [keyOf(r), idx]));
+      valid.forEach(r => {
+        const k = keyOf(r);
+        const existingIdx = idxByKey.get(k);
+        if (existingIdx !== undefined) {
+          this.rules[existingIdx] = r;
+          updated++;
+        } else {
+          idxByKey.set(k, this.rules.length);
+          this.rules.push(r);
+          added++;
+        }
+      });
+    }
+
+    this._saveRules();
+    return { added, updated, total: this.rules.length };
+  }
+
+  /**
    * Hapus sebuah aturan
    */
   deleteRule(ruleId) {

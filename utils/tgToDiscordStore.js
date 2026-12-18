@@ -293,6 +293,63 @@ class TgToDiscordStore {
     return [...this.channels];
   }
 
+  /**
+   * Import banyak mapping TG→DC sekaligus (1x tulis disk & 1x rebuild Map).
+   * @param {Array} items
+   * @param {{ mode?: 'merge'|'replace' }} opts
+   */
+  importBulk(items = [], opts = {}) {
+    const mode = opts.mode === 'replace' ? 'replace' : 'merge';
+    const validItems = Array.isArray(items)
+      ? items.filter(ch => ch && ch.tgChatId && ch.dcWebhookUrl)
+      : [];
+
+    const normalize = (ch, fallbackIdx) => ({
+      name:             String(ch.name || `tg-ch-${fallbackIdx}`).trim(),
+      tgChatId:         normalizeTgChatId(ch.tgChatId),
+      tgThreadId:       normalizeTgThreadId(ch.tgThreadId),
+      botKey:           String(ch.botKey || '1').trim(),
+      dcWebhookUrl:     String(ch.dcWebhookUrl).trim(),
+      autoPingText:     ch.autoPingText || null,
+      autoPingPosition: ch.autoPingPosition || 'bottom',
+      channelTag:       ch.channelTag !== undefined ? !!ch.channelTag : false,
+      ghostPing:        ch.ghostPing !== undefined ? !!ch.ghostPing : false,
+    });
+
+    const keyOf = (ch) => `${extractBareTgId(ch.tgChatId)}:${ch.tgThreadId || ''}`;
+    let added = 0;
+    let updated = 0;
+
+    if (mode === 'replace') {
+      const dedup = new Map();
+      validItems.forEach((raw, i) => {
+        const norm = normalize(raw, i + 1);
+        dedup.set(keyOf(norm), norm);
+      });
+      this.channels = Array.from(dedup.values());
+      added = this.channels.length;
+    } else {
+      const idxByKey = new Map(this.channels.map((c, idx) => [keyOf(c), idx]));
+      validItems.forEach((raw, i) => {
+        const norm = normalize(raw, this.channels.length + i + 1);
+        const k = keyOf(norm);
+        const existingIdx = idxByKey.get(k);
+        if (existingIdx !== undefined) {
+          this.channels[existingIdx] = norm;
+          updated++;
+        } else {
+          idxByKey.set(k, this.channels.length);
+          this.channels.push(norm);
+          added++;
+        }
+      });
+    }
+
+    this._save();
+    this._rebuildMap();
+    return { added, updated, total: this.channels.length, skipped: Math.max(0, (Array.isArray(items) ? items.length : 0) - validItems.length) };
+  }
+
   get size() { return this.channels.length; }
 
   // ─── Hot-reload ───────────────────────────────────────────────────────────────

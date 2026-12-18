@@ -689,6 +689,99 @@ class ChannelStore {
     return Object.fromEntries(this.categoryDelays);
   }
 
+  /** Ambil daftar nama kategori kustom */
+  getCategoryNames() {
+    return Array.from(this.customCategories);
+  }
+
+  /**
+   * Import banyak mapping channel sekaligus (1x tulis disk & 1x rebuild Map).
+   * @param {Array} items
+   * @param {{ mode?: 'merge'|'replace', categories?: Array, categoryDelays?: Object }} opts
+   */
+  importBulk(items = [], opts = {}) {
+    const mode = opts.mode === 'replace' ? 'replace' : 'merge';
+    const validItems = Array.isArray(items)
+      ? items.filter(ch => ch && ch.discordId && (ch.tgChatId || ch.dcWebhookUrl))
+      : [];
+
+    const normalize = (ch, fallbackIdx) => ({
+      category:          ch.category ? String(ch.category).trim() : 'General',
+      name:              ch.name ? String(ch.name).trim() : `channel-${fallbackIdx}`,
+      discordId:         String(ch.discordId).trim(),
+      tgChatId:          String(ch.tgChatId || '').trim(),
+      botKey:            String(ch.botKey || '1').trim(),
+      threadId:          ch.threadId ? String(ch.threadId).trim() : null,
+      dcWebhookUrl:      ch.dcWebhookUrl ? String(ch.dcWebhookUrl).trim() : null,
+      targetChannelId:   ch.targetChannelId ? String(ch.targetChannelId).trim() : null,
+      targetGuildId:     ch.targetGuildId ? String(ch.targetGuildId).trim() : null,
+      dcThreadId:        ch.dcThreadId ? String(ch.dcThreadId).trim() : null,
+      dcCustomUsername:  ch.dcCustomUsername || null,
+      dcCustomAvatarUrl: ch.dcCustomAvatarUrl || null,
+      dcAutoPing:        ch.dcAutoPing || null,
+      dcOnlyWithMedia:   ch.dcOnlyWithMedia === true,
+      dcStripInvites:    ch.dcStripInvites !== false,
+      forwardDelayMs:    typeof ch.forwardDelayMs === 'number' ? ch.forwardDelayMs : -1,
+      lastActiveAt:      ch.lastActiveAt || null,
+      lastCheckStatus:   ch.lastCheckStatus || 'unknown',
+      lastCheckError:    ch.lastCheckError || null,
+    });
+
+    let added = 0;
+    let updated = 0;
+
+    if (mode === 'replace') {
+      const dedup = new Map();
+      validItems.forEach((raw, i) => {
+        const norm = normalize(raw, i + 1);
+        dedup.set(norm.discordId, norm);
+      });
+      this.channels = Array.from(dedup.values());
+      added = this.channels.length;
+      this.customCategories = new Set(['General']);
+      this.categoryDelays = new Map();
+    } else {
+      const indexById = new Map(this.channels.map((c, idx) => [c.discordId, idx]));
+      validItems.forEach((raw, i) => {
+        const norm = normalize(raw, this.channels.length + i + 1);
+        const existingIdx = indexById.get(norm.discordId);
+        if (existingIdx !== undefined) {
+          norm.lastActiveAt = this.channels[existingIdx].lastActiveAt || norm.lastActiveAt;
+          norm.lastCheckStatus = this.channels[existingIdx].lastCheckStatus || norm.lastCheckStatus;
+          norm.lastCheckError = this.channels[existingIdx].lastCheckError || norm.lastCheckError;
+          this.channels[existingIdx] = norm;
+          updated++;
+        } else {
+          indexById.set(norm.discordId, this.channels.length);
+          this.channels.push(norm);
+          added++;
+        }
+      });
+    }
+
+    if (Array.isArray(opts.categories)) {
+      opts.categories.forEach(c => {
+        if (c && String(c).trim()) this.customCategories.add(String(c).trim());
+      });
+    }
+    this.channels.forEach(ch => {
+      if (ch.category) this.customCategories.add(ch.category);
+    });
+
+    if (opts.categoryDelays && typeof opts.categoryDelays === 'object') {
+      for (const [k, v] of Object.entries(opts.categoryDelays)) {
+        const name = String(k || '').trim();
+        if (name) this.categoryDelays.set(name, Math.max(0, Number(v) || 0));
+      }
+    }
+
+    this._saveCategories();
+    this._saveCategoryDelays();
+    this._save();
+    this._rebuildMap();
+    return { added, updated, total: this.channels.length, skipped: Math.max(0, (Array.isArray(items) ? items.length : 0) - validItems.length) };
+  }
+
   get size() { return this.channels.length; }
 }
 
