@@ -24,6 +24,17 @@ class DiscordRegistry {
   }
 
   /**
+   * Hapus client (akun dihapus dari dashboard)
+   */
+  removeClient(client, token = null) {
+    this.clients = this.clients.filter(c => c !== client);
+    if (token) {
+      const t = String(token).trim();
+      this.tags.delete(t); this.statuses.delete(t); this.errors.delete(t);
+    }
+  }
+
+  /**
    * Dapatkan semua client Discord aktif
    * @returns {Array}
    */

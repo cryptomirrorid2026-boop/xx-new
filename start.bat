@@ -47,7 +47,11 @@ echo  [INFO] Memulai bot...
 echo  [INFO] Tekan Ctrl+C untuk menghentikan
 echo.
 
-taskkill /F /IM cloudflared.exe >nul 2>&1
+rem Hanya matikan cloudflared milik bot ini (dari PID file), JANGAN semua cloudflared di PC
+if exist "data\cf.pid" (
+    for /f %%p in (data\cf.pid) do taskkill /F /T /PID %%p >nul 2>&1
+    del /f /q "data\cf.pid" >nul 2>&1
+)
 if exist "data\tunnel.pid" del /f /q "data\tunnel.pid" >nul 2>&1
 
 :restart

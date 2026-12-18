@@ -623,12 +623,22 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
       }
     } catch (_) {}
 
-    if (process.platform === 'win32') {
-      try {
-        const { execSync } = require('child_process');
-        execSync('taskkill /F /IM cloudflared.exe', { stdio: 'ignore' });
-      } catch (_) {}
-    }
+    // Matikan cloudflared milik bot ini saja (dari PID file), bukan semua cloudflared di mesin
+    try {
+      const cfPidPath = path.join(dataDir, 'cf.pid');
+      if (fs.existsSync(cfPidPath)) {
+        const cfPid = parseInt(fs.readFileSync(cfPidPath, 'utf8').trim(), 10);
+        if (cfPid) {
+          if (process.platform === 'win32') {
+            const { execSync } = require('child_process');
+            try { execSync(`taskkill /F /T /PID ${cfPid}`, { stdio: 'ignore' }); } catch (_) {}
+          } else {
+            try { process.kill(cfPid, 'SIGKILL'); } catch (_) {}
+          }
+        }
+        fs.unlinkSync(cfPidPath);
+      }
+    } catch (_) {}
 
     try {
       if (fs.existsSync(tunnelPath)) fs.unlinkSync(tunnelPath);
@@ -940,8 +950,7 @@ function registerTelegramCommands(tgManager, channelMap, config, channelStore = 
     reply(msg.chat.id, `🔄 <b>Bot akan direstart...</b>\n\nPM2 akan menghidupkan kembali dalam beberapa detik.`);
     logger.warn('Admin meminta restart bot via Telegram');
     setTimeout(() => {
-      messageStore._flushToDisk?.();
-      process.exit(0);
+      require('../utils/selfRestart').restartSelf('telegram');
     }, 2000);
   });
 

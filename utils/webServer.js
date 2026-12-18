@@ -31,6 +31,9 @@ const botBlasterManager = require('./botBlasterManager');
 const historyForwardManager = require('./historyForwardManager');
 const tgUserbotRegistry = require('./tgUserbotRegistry');
 const tgToDiscordHandler = require('../handlers/tgToDiscordHandler');
+const instanceLock      = require('./instanceLock');
+const { restartSelf }   = require('./selfRestart');
+let activeServer = null;
 
 // ─── Multer: Watermark upload ─────────────────────────────────
 const storage = multer.diskStorage({
@@ -843,8 +846,19 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
       });
     }
 
-    pushEvent('info', 'Configuration updated via dashboard — restart required');
-    res.json({ success: true, message: 'Config updated. Please restart the bot.' });
+    // Akun Discord baru/dihapus langsung diterapkan tanpa restart (akun lama tidak login ulang)
+    let dcSync = false;
+    if (updates.DISCORD_TOKENS !== undefined && updates.DISCORD_TOKENS !== (curEnv.DISCORD_TOKENS || '')) {
+      process.env.DISCORD_TOKENS = updates.DISCORD_TOKENS;
+      try { process.emit('mirror_sync_discord_accounts'); dcSync = true; } catch (_) {}
+    }
+
+    pushEvent('info', dcSync
+      ? 'Config tersimpan — akun Discord langsung diperbarui tanpa restart'
+      : 'Configuration updated via dashboard — restart required');
+    res.json({ success: true, discordHotSynced: dcSync, message: dcSync
+      ? 'Config tersimpan. Akun Discord baru langsung login tanpa restart.'
+      : 'Config updated. Please restart the bot.' });
   });
 
   // ── Watermark ────────────────────────────────────────────────
@@ -1580,36 +1594,15 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
 
   // ── Restart ──────────────────────────────────────────────────
   app.post('/api/restart', (_, res) => {
-    res.json({ success: true });
+    res.json({ success: true, startedAt: instanceLock.STARTED_AT });
     pushEvent('warning', 'Bot restarting via dashboard...');
-    try { process.emit('mirror_cleanup_tunnel'); } catch (_) {}
-
-    // Coba trigger PM2 restart HANYA untuk proses bot ini (jangan 'pm2 restart all' agar project lain aman!)
-    try {
-      const { exec } = require('child_process');
-      if (process.env.pm_id !== undefined || process.env.PM2_HOME) {
-        const rawTarget = process.env.pm_id !== undefined
-          ? String(process.env.pm_id)
-          : (process.env.PM2_APP_NAME || 'discord-to-telegram-mirror');
-        const safeTarget = /^[a-zA-Z0-9_.-]+$/.test(rawTarget) ? rawTarget : 'discord-to-telegram-mirror';
-        logger.info(`Memicu PM2 restart untuk proses '${safeTarget}' dengan --update-env...`);
-        setTimeout(() => {
-          exec(`pm2 restart "${safeTarget}" --update-env`, (err) => {
-            if (err) {
-              logger.warn('Gagal exec pm2 restart, fallback ke process.exit:', err.message);
-              const exitCode = (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER) ? 1 : 0;
-              process.exit(exitCode);
-            }
-          });
-        }, 300);
-        return;
-      }
-    } catch (_) {}
-
-    // Di cloud (Railway/Render), exit code 1 memicu auto-restart container (On Failure).
-    // Exit code 0 membuat Railway menganggap selesai (Completed) dan mati permanen.
-    const exitCode = (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER) ? 1 : 0;
-    setTimeout(() => process.exit(exitCode), 1000);
+    // Tutup koneksi SSE & server HTTP lebih dulu supaya port cepat dilepas untuk proses baru
+    setTimeout(() => {
+      try { process.emit('mirror_cleanup_tunnel'); } catch (_) {}
+      try { activeServer && activeServer.close(); } catch (_) {}
+      try { activeServer && activeServer.closeAllConnections && activeServer.closeAllConnections(); } catch (_) {}
+      restartSelf('dashboard');
+    }, 300);
   });
 
   // ── Health Check Endpoint ──────────────────────────────────
@@ -1618,6 +1611,9 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
       status: 'ok',
       service: 'Nexus Mirror Bot Dashboard',
       port,
+      pid: process.pid,
+      instanceId: instanceLock.INSTANCE_ID,
+      startedAt: instanceLock.STARTED_AT,
       timestamp: new Date().toISOString()
     });
   });
@@ -1625,27 +1621,55 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   // ── Fallback SPA ─────────────────────────────────────────────
   app.use((_, res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 
-  const server = app.listen(port, '0.0.0.0', () => {
-    logger.success('🌐 Dashboard & API aktif di', `http://0.0.0.0:${port}`);
-    try {
-      const dataDir = path.join(__dirname, '..', 'data');
-      if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(dataDir, 'web-port.json'),
-        JSON.stringify({ port, updatedAt: new Date().toISOString() }, null, 2)
-      );
-    } catch (_) {}
-  });
+  // ── Listen dengan anti-tabrakan port ──────────────────────
+  // Saat restart, port lama kadang belum dilepas proses sebelumnya (TIME_WAIT/shutdown).
+  // Dulu bot langsung lompat ke port+1 → tunnel tetap mengarah ke port lama → web "tidak bisa
+  // diakses". Sekarang: tunggu & coba ulang port yang SAMA dulu, baru pindah ke port cadangan
+  // yang aman (tidak pernah ke port milik project lain).
+  const preferredPort = port;
+  const RESERVED = new Set(FORBIDDEN_PORTS);
+  const fallbackPorts = [preferredPort + 1, preferredPort + 2, preferredPort + 3, preferredPort + 5, preferredPort + 10]
+    .filter(p => !RESERVED.has(p) && p < 65535);
+  let attempt = 0;
+  let server = null;
 
-  server.on('error', err => {
-    if (err.code === 'EADDRINUSE') {
-      logger.warn(`⚠️ Port ${port} sedang dipakai project lain! Mengalihkan ke port ${port + 1}...`);
-      server.close();
-      startWebServer(tgManager, channelMap, port + 1, tg2dcStore);
-    } else logger.error('Web server error', err.message);
-  });
+  const tryListen = (p) => {
+    server = app.listen(p, '0.0.0.0', () => {
+      port = p;
+      activeServer = server;
+      if (p !== preferredPort) {
+        logger.warn(`⚠️ Port ${preferredPort} dipakai proses lain — dashboard sementara di port ${p}. Tunnel otomatis mengikuti.`);
+      }
+      logger.success('🌐 Dashboard & API aktif di', `http://0.0.0.0:${p}`);
+      instanceLock.writePortFile(p);
+    });
+    server.keepAliveTimeout = 5000;
+    server.on('error', async err => {
+      if (err.code !== 'EADDRINUSE') { logger.error('Web server error', err.message); return; }
+      attempt++;
+      // 1) Port utama dipakai: cek apakah itu instance bot ini yang lama (sedang shutdown)
+      if (p === preferredPort && attempt <= 20) {
+        const h = await instanceLock.probeHealth(p, 800);
+        const who = h && h.service === 'Nexus Mirror Bot Dashboard'
+          ? (h.instanceId === instanceLock.INSTANCE_ID ? 'proses lama bot ini (sedang berhenti)' : 'Mirror Bot dari folder LAIN')
+          : 'project lain';
+        if (attempt === 1 || attempt % 5 === 0) logger.warn(`⏳ Port ${p} masih dipakai ${who}. Menunggu port dilepas... (${attempt}/20)`);
+        // Mirror bot folder lain / project lain: jangan tunggu lama
+        if (who !== 'proses lama bot ini (sedang berhenti)' && attempt >= 3) {
+          return tryListen(fallbackPorts[0]);
+        }
+        return setTimeout(() => tryListen(p), 1000);
+      }
+      // 2) Coba port cadangan berikutnya
+      const idx = fallbackPorts.indexOf(p);
+      const next = fallbackPorts[idx + 1] ?? (p === preferredPort ? fallbackPorts[0] : undefined);
+      if (next) return tryListen(next);
+      logger.error(`❌ Semua port dashboard (${preferredPort}, ${fallbackPorts.join(', ')}) sedang dipakai. Ubah PORT di .env.`);
+    });
+  };
 
-  return server;
+  tryListen(preferredPort);
+  return { get server() { return server; } };
 }
 
 module.exports = { startWebServer, pushEvent };

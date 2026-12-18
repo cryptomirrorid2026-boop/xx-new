@@ -46,6 +46,18 @@ const loginGuard            = require('./utils/loginGuard');
 
 // ─── Banner ───────────────────────────────────────────────────────────────────
 logger.banner();
+
+// ─── Kunci satu instance (SINKRON, sebelum login Discord/Telegram & web server) ─
+// Dua instance dari folder yang sama = akun Discord & session Telegram dipakai 2 kali
+// = Discord/Telegram mencabut token. Instance kedua langsung berhenti di sini.
+{
+  const { findRunningDuplicateSync } = require('./utils/instanceLock');
+  const dup = findRunningDuplicateSync();
+  if (dup) {
+    logger.error(`⛔ Bot dari folder ini SUDAH berjalan (PID ${dup.pid}, port ${dup.port}). Instance ini dihentikan agar token tidak dicabut Discord.`);
+    process.exit(0);
+  }
+}
 memoryGuard.start();
 
 
@@ -385,8 +397,11 @@ if (discordTokens.length === 0) {
 loginGuard.prune(discordTokens);
 logger.info(`🛡️ Login Guard aktif: maks ${loginGuard.limits.perHour} login/jam & ${loginGuard.limits.perDay} login/hari per akun (mencegah token di-reset Discord)`);
 
-discordTokens.forEach((token, idx) => {
+const activeAccounts = new Map(); // token -> { client, loginTimer }
+
+function startDiscordAccount(token, idx, staggerIdx = idx) {
   const accountNum = idx + 1;
+  if (activeAccounts.has(token)) return;
 
   // Token yang sudah tercatat mati (4004) tidak dicoba login lagi sampai diganti di .env
   if (loginGuard.isRevoked(token)) {
@@ -399,6 +414,8 @@ discordTokens.forEach((token, idx) => {
 
   const client = new Client({ checkUpdate: false });
   discordRegistry.addClient(client);
+  const entry = { client, loginTimer: null };
+  activeAccounts.set(token, entry);
 
   client.once('ready', (c) => {
     logger.success(`Discord Akun #${accountNum} online: ${c.user.tag}`);
@@ -470,7 +487,7 @@ discordTokens.forEach((token, idx) => {
   });
 
   // Jeda bertahap antar akun + acak (pola login tidak serentak / tidak robotik)
-  const staggerMs = idx * 8000 + Math.floor(Math.random() * 3000);
+  const staggerMs = staggerIdx * 8000 + Math.floor(Math.random() * 3000);
   const guardWaitMs = loginGuard.getWaitMs(token);
   const loginDelayMs = Math.max(staggerMs, guardWaitMs);
   if (guardWaitMs > staggerMs) {
@@ -478,7 +495,7 @@ discordTokens.forEach((token, idx) => {
     logger.warn(`🛡️ Login Guard: Akun #${accountNum} terlalu sering login ulang (restart beruntun). Login ditunda ${mins} menit agar token tidak di-reset Discord.`);
     discordRegistry.setStatus(token, 'connecting', null, `Ditunda ${mins} menit (Login Guard)`);
   }
-  const loginTimer = setTimeout(() => {
+  entry.loginTimer = setTimeout(() => {
     logger.info(`Login Discord Akun #${accountNum}${loginDelayMs > 0 ? ` (jeda aman ${Math.round(loginDelayMs / 1000)}s)` : ''}...`);
     loginGuard.recordLogin(token);
     client.login(token).catch(err => {
@@ -491,6 +508,45 @@ discordTokens.forEach((token, idx) => {
     });
   }, loginDelayMs);
 
+}
+
+discordTokens.forEach((token, idx) => startDiscordAccount(token, idx));
+
+// ─── Hot-Sync Akun Discord (tanpa restart) ───────────────────────────────────
+// Dipanggil setelah Save di dashboard. Akun BARU langsung login, akun yang DIHAPUS
+// di-logout. Akun lama yang tidak berubah TIDAK login ulang → aman dari reset token.
+function syncDiscordAccounts() {
+  const latest = parseDiscordTokens(false);
+  const latestSet = new Set(latest);
+  let added = 0, removed = 0;
+
+  for (const [token, entry] of activeAccounts) {
+    if (!latestSet.has(token)) {
+      try { clearTimeout(entry.loginTimer); } catch (_) {}
+      try { entry.client.removeAllListeners(); entry.client.destroy(); } catch (_) {}
+      discordRegistry.removeClient(entry.client, token);
+      activeAccounts.delete(token);
+      removed++;
+    }
+  }
+
+  let staggerIdx = 0;
+  latest.forEach((token, idx) => {
+    if (!activeAccounts.has(token)) {
+      startDiscordAccount(token, idx, staggerIdx++);
+      if (activeAccounts.has(token)) added++;
+    }
+  });
+
+  loginGuard.prune(latest);
+  if (added || removed) {
+    logger.success(`🔄 Hot-sync akun Discord: +${added} akun baru login, -${removed} akun dihapus (tanpa restart).`);
+    pushEvent('success', `🔄 Akun Discord diperbarui tanpa restart: +${added} baru, -${removed} dihapus`);
+  }
+  return { added, removed, total: activeAccounts.size };
+}
+process.on('mirror_sync_discord_accounts', () => {
+  try { syncDiscordAccounts(); } catch (err) { logger.error('Hot-sync akun Discord gagal', err.message); }
 });
 
 // ─── Statistik Periodik (tiap 30 menit) ──────────────────────────────────────
