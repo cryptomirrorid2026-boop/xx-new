@@ -340,10 +340,12 @@ class AutoLinkManager {
 
     const { guild } = found;
 
-    // Fetch channels jika belum lengkap di cache
-    try {
-      await guild.channels.fetch();
-    } catch (_) {}
+    // Hanya fetch REST jika cache Gateway kosong (menghindari spam REST pada user token)
+    if (!guild.channels?.cache || guild.channels.cache.size === 0) {
+      try {
+        await guild.channels.fetch();
+      } catch (_) {}
+    }
 
     const catId = String(sourceCategoryId).trim();
     const categoryChannel = guild.channels.cache.get(catId);

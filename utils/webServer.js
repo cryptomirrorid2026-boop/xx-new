@@ -9,6 +9,7 @@ const express = require('express');
 const cors    = require('cors');
 const path    = require('path');
 const os      = require('os');
+const crypto  = require('crypto');
 const multer  = require('multer');
 
 const logger            = require('./logger');
@@ -170,42 +171,71 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   }, 60 * 60 * 1000); // Check every hour
 
   // ── Dashboard Authentication Middleware ────────────────────
-  const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || process.env.ADMIN_PASSWORD || '';
+  // KEAMANAN: Dashboard berisi token akun Discord/Telegram & diekspos ke internet via tunnel.
+  // Dashboard TIDAK BOLEH berjalan tanpa password. Jika belum diset, password acak dibuat otomatis
+  // dan disimpan ke .env (lihat log console saat start untuk melihatnya).
+  let DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || process.env.ADMIN_PASSWORD || '';
+  if (!DASHBOARD_PASSWORD) {
+    DASHBOARD_PASSWORD = crypto.randomBytes(9).toString('base64url');
+    try {
+      envManager.updateEnv({ DASHBOARD_PASSWORD });
+      process.env.DASHBOARD_PASSWORD = DASHBOARD_PASSWORD;
+    } catch (e) {
+      logger.warn('Gagal menyimpan DASHBOARD_PASSWORD ke .env:', e.message);
+    }
+    logger.warn('════════════════════════════════════════════════════════════');
+    logger.warn('🔐 DASHBOARD_PASSWORD belum diset — password baru dibuat otomatis:');
+    logger.warn(`🔐 ${DASHBOARD_PASSWORD}`);
+    logger.warn('🔐 Tersimpan di .env (DASHBOARD_PASSWORD). Gunakan untuk login dashboard.');
+    logger.warn('════════════════════════════════════════════════════════════');
+  }
+
+  // Token sesi = HMAC dari password (password asli tidak pernah dikirim balik ke browser)
+  const SESSION_TOKEN = crypto.createHmac('sha256', DASHBOARD_PASSWORD).update('nexus-dashboard-session-v1').digest('hex');
+  const safeEqual = (a, b) => {
+    const ba = Buffer.from(String(a || ''));
+    const bb = Buffer.from(String(b || ''));
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+  };
+  const extractToken = (req) => (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '') ||
+                                req.headers['x-dashboard-key'] ||
+                                req.query.key || '';
+  const isValidSession = (token) => safeEqual(token, SESSION_TOKEN) || safeEqual(token, DASHBOARD_PASSWORD);
+
+  // Anti brute-force: maks 5 percobaan gagal per IP per 15 menit
+  const loginFails = new Map();
+  const clientIp = (req) => String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || '').trim();
 
   // Endpoint cek status auth
   app.get('/api/auth/status', (req, res) => {
-    const token = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '') ||
-                  req.headers['x-dashboard-key'] ||
-                  req.query.key;
-    const isAuthenticated = !DASHBOARD_PASSWORD || (token === DASHBOARD_PASSWORD);
     res.json({
-      authRequired: Boolean(DASHBOARD_PASSWORD),
-      authenticated: isAuthenticated
+      authRequired: true,
+      authenticated: isValidSession(extractToken(req))
     });
   });
 
   // Endpoint login verifikasi password
   app.post('/api/auth/login', (req, res) => {
+    const ip = clientIp(req);
+    const now = Date.now();
+    const rec = loginFails.get(ip);
+    if (rec && rec.count >= 5 && now - rec.first < 15 * 60 * 1000) {
+      return res.status(429).json({ success: false, error: 'Terlalu banyak percobaan login gagal. Coba lagi 15 menit lagi.' });
+    }
     const { password } = req.body || {};
-    if (!DASHBOARD_PASSWORD) {
-      return res.json({ success: true, message: 'No password configured' });
+    if (safeEqual(password, DASHBOARD_PASSWORD)) {
+      loginFails.delete(ip);
+      return res.json({ success: true, token: SESSION_TOKEN });
     }
-    if (password === DASHBOARD_PASSWORD) {
-      return res.json({ success: true, token: DASHBOARD_PASSWORD });
-    }
+    if (!rec || now - rec.first >= 15 * 60 * 1000) loginFails.set(ip, { count: 1, first: now });
+    else rec.count++;
+    logger.warn(`🔐 Percobaan login dashboard GAGAL dari IP ${ip}`);
     return res.status(401).json({ success: false, error: 'Password dashboard salah!' });
   });
 
-  // Middleware wajib login jika DASHBOARD_PASSWORD diset
+  // Middleware wajib login (selalu aktif)
   const requireAuth = (req, res, next) => {
-    if (!DASHBOARD_PASSWORD) return next();
-
-    const authHeader = req.headers['authorization'] || '';
-    const token = authHeader.replace(/^Bearer\s+/i, '') ||
-                  req.headers['x-dashboard-key'] ||
-                  req.query.key;
-
-    if (token === DASHBOARD_PASSWORD) {
+    if (isValidSession(extractToken(req))) {
       return next();
     }
 
@@ -503,7 +533,8 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
   app.get('/api/autolink/bots', async (_, res) => {
     try {
       const bots = await discordBotPool.listBots();
-      res.json(bots);
+      // Jangan pernah ekspos raw token ke browser
+      res.json(bots.map(({ token, ...safe }) => safe));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -732,17 +763,32 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
       dcReplyQuote, dcStripInvites, dcOnlyWithMedia,
       dcCustomName, dcCustomAvatar, dcAutoPing
     } = req.body;
-    
+
+    // Browser hanya memegang placeholder "__KEEP__:<hash>" untuk rahasia yang sudah ada.
+    // Resolve kembali ke nilai asli dari .env; placeholder yang tidak dikenali dibuang.
+    const curEnv = envManager.readEnv();
+    const curDcTokens = String(curEnv.DISCORD_TOKENS || '').split(/[\r\n,]+/).map(t => t.trim()).filter(Boolean);
+    const curTgBots = Object.keys(curEnv).filter(k => /^TELEGRAM_BOT_\d+$/.test(k)).map(k => curEnv[k]);
+
     const updates = {};
-    if (discordTokens !== undefined)
-      updates['DISCORD_TOKENS'] = Array.isArray(discordTokens) ? discordTokens.join(',') : discordTokens;
-    if (Array.isArray(telegramBots)) {
-      telegramBots.forEach(b => { updates[`TELEGRAM_BOT_${b.id}`] = b.token; });
+    if (discordTokens !== undefined) {
+      const list = (Array.isArray(discordTokens) ? discordTokens : String(discordTokens).split(','))
+        .map(t => envManager.resolveSecret(String(t || '').trim(), curDcTokens))
+        .filter(Boolean);
+      updates['DISCORD_TOKENS'] = [...new Set(list)].join(',');
     }
-    
+    let telegramBotsResolved = false;
+    if (Array.isArray(telegramBots)) {
+      telegramBotsResolved = true;
+      telegramBots.forEach(b => {
+        const tok = envManager.resolveSecret(String(b.token || '').trim(), curTgBots);
+        if (tok) updates[`TELEGRAM_BOT_${b.id}`] = tok;
+      });
+    }
+
     if (tgApiId !== undefined) updates['TG_API_ID'] = tgApiId;
-    if (tgApiHash !== undefined) updates['TG_API_HASH'] = tgApiHash;
-    if (tgUserSession !== undefined) updates['TG_USER_SESSIONS'] = tgUserSession;
+    if (tgApiHash !== undefined && !envManager.isSecretRef(tgApiHash)) updates['TG_API_HASH'] = tgApiHash;
+    if (tgUserSession !== undefined && !envManager.isSecretRef(tgUserSession)) updates['TG_USER_SESSIONS'] = tgUserSession;
 
     if (dcReplyQuote !== undefined) updates['DC_TO_DC_REPLY_QUOTE'] = dcReplyQuote ? 'true' : 'false';
     if (dcStripInvites !== undefined) updates['DC_TO_DC_STRIP_INVITES'] = dcStripInvites ? 'true' : 'false';
@@ -774,21 +820,21 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     if (rateLimitDelay !== undefined) updates['RATE_LIMIT_DELAY'] = rateLimitDelay;
     if (healthPort !== undefined) updates['HEALTH_PORT'] = healthPort;
 
-    const prevSession = (envManager.readEnv().TG_USER_SESSIONS || process.env.TG_USER_SESSIONS || '').trim();
-    updates._deleteMissingTelegramBots = true;
+    const prevSession = (curEnv.TG_USER_SESSIONS || process.env.TG_USER_SESSIONS || '').trim();
+    if (telegramBotsResolved) updates._deleteMissingTelegramBots = true;
     envManager.updateEnv(updates);
 
     // Sinkronkan juga ke process.env agar perubahan kredensial/flag TG→DC langsung terbaca di memori
     if (tgApiId !== undefined) process.env.TG_API_ID = String(tgApiId);
-    if (tgApiHash !== undefined) process.env.TG_API_HASH = String(tgApiHash);
-    if (tgUserSession !== undefined) process.env.TG_USER_SESSIONS = String(tgUserSession);
+    if (updates.TG_API_HASH !== undefined) process.env.TG_API_HASH = String(updates.TG_API_HASH);
+    if (updates.TG_USER_SESSIONS !== undefined) process.env.TG_USER_SESSIONS = String(updates.TG_USER_SESSIONS);
     if (forwardBotMessages !== undefined) {
       process.env.FORWARD_BOT_MESSAGES = forwardBotMessages ? 'true' : 'false';
       process.env.TG_TO_DC_FORWARD_BOT_MESSAGES = forwardBotMessages ? 'true' : 'false';
     }
 
     // Jika TG_USER_SESSIONS berubah ke session baru, hot-reload userbot otomatis tanpa harus tunggu restart manual
-    if (tgUserSession !== undefined && String(tgUserSession).trim() && String(tgUserSession).trim() !== prevSession) {
+    if (updates.TG_USER_SESSIONS !== undefined && String(updates.TG_USER_SESSIONS).trim() && String(updates.TG_USER_SESSIONS).trim() !== prevSession) {
       tgToDiscordHandler.registerTgToDiscordHandlers(null, {
         enabled: process.env.TG_TO_DC_ENABLED !== 'false',
         forwardBotMessages: process.env.TG_TO_DC_FORWARD_BOT_MESSAGES !== 'false',
@@ -1153,13 +1199,14 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     }
   });
 
-  app.get('/api/promo/tokens', (_, res) => res.json(promoManager.getTokens()));
+  app.get('/api/promo/tokens', (_, res) => res.json(promoManager.getTokens().map(({ token, ...safe }) => safe)));
   app.post('/api/promo/tokens', async (req, res) => {
     const { token, name } = req.body;
     if (!token) return res.status(400).json({ error: 'Token Discord wajib diisi' });
     try {
       const tok = await promoManager.addToken(token, name);
-      res.json({ success: true, token: tok });
+      const { token: _raw, ...safeTok } = tok || {};
+      res.json({ success: true, token: safeTok });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -1176,8 +1223,12 @@ function startWebServer(tgManager, channelMap, port = 7080, tg2dcStore = null) {
     else res.status(404).json({ error: 'Token tidak ditemukan' });
   });
   app.post('/api/promo/tokens/import', (_, res) => {
-    const result = promoManager.importFromMirrorBot();
-    res.json({ success: true, ...result });
+    try {
+      const result = promoManager.importFromMirrorBot();
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
   });
 
   // ── DM-to-DM Target Servers ──────────────────────────────────

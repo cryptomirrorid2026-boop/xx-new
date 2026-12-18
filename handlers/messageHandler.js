@@ -23,6 +23,20 @@ const channelStore = require('../utils/channelStore');
 const dcWebhookCache = new Map();
 const dcChannelCache = new Map();
 
+// ─── REST Throttle (Proteksi Akun User) ──────────────────────────────────────
+// Akun user (selfbot) yang memanggil REST berulang-ulang per pesan (fetch channels/
+// roles/members yang tidak ada) akan memicu deteksi otomasi Discord dan token
+// di-reset. Setiap lookup REST yang sama hanya boleh dilakukan 1x per 10 menit.
+const _restThrottle = new Map();
+function restAllowed(key, windowMs = 10 * 60 * 1000) {
+  const now = Date.now();
+  const last = _restThrottle.get(key);
+  if (last && now - last < windowMs) return false;
+  _restThrottle.set(key, now);
+  if (_restThrottle.size > 5000) _restThrottle.clear();
+  return true;
+}
+
 async function getDcWebhookInfo(webhookUrl) {
   if (dcWebhookCache.has(webhookUrl)) return dcWebhookCache.get(webhookUrl);
   try {
@@ -86,7 +100,7 @@ async function findTargetChannel(sourceChannel, targetGuild, parent) {
   let targetChannel = searchInCache();
 
   // 3. Fetch dari target guild jika belum lengkap di cache
-  if (!targetChannel) {
+  if (!targetChannel && restAllowed(`chs:${targetGuild.id}`)) {
     try {
       await targetGuild.channels?.fetch().catch(() => null);
       targetChannel = searchInCache();
@@ -234,8 +248,9 @@ async function translateDcToDcMentions(client, text, sourceGuild, targetWebhookU
       const sourceRoleId = match[1];
 
       let sourceRole = sourceGuild?.roles?.cache?.get(sourceRoleId);
-      if (!sourceRole) {
-        try { sourceRole = await sourceGuild?.roles?.fetch(sourceRoleId).catch(() => null); } catch (_) {}
+      if (!sourceRole && sourceGuild && restAllowed(`roles:${sourceGuild.id}`)) {
+        try { await sourceGuild.roles.fetch().catch(() => null); } catch (_) {}
+        sourceRole = sourceGuild.roles?.cache?.get(sourceRoleId);
       }
 
       const index = match.index;
@@ -251,7 +266,7 @@ async function translateDcToDcMentions(client, text, sourceGuild, targetWebhookU
 
       if (targetGuild) {
         let targetRole = targetGuild.roles?.cache?.find(r => r.name.toLowerCase() === roleName);
-        if (!targetRole) {
+        if (!targetRole && restAllowed(`roles:${targetGuild.id}`)) {
           try {
             const roles = await targetGuild.roles?.fetch().catch(() => null);
             targetRole = roles?.find(r => r.name.toLowerCase() === roleName);
@@ -278,7 +293,7 @@ async function translateDcToDcMentions(client, text, sourceGuild, targetWebhookU
       let userInTarget = false;
       if (targetGuild) {
         userInTarget = targetGuild.members?.cache?.has(sourceUserId);
-        if (!userInTarget) {
+        if (!userInTarget && restAllowed(`mem:${targetGuild.id}:${sourceUserId}`, 60 * 60 * 1000)) {
           try {
             const m = await targetGuild.members?.fetch(sourceUserId).catch(() => null);
             if (m) userInTarget = true;

@@ -57,13 +57,23 @@ class DiscordRegistry {
       const ch = c.channels?.cache?.get(channelId);
       if (ch) return ch;
     }
-    // 2. Fetch jika belum ada di cache
-    for (const c of this.clients) {
+    // 2. Fetch REST hanya sekali per channel tak dikenal dalam 10 menit, dan hanya
+    //    pakai satu akun yang online. Memanggil fetch beruntun di semua akun untuk
+    //    channel yang tidak bisa diakses = rentetan 403/404 = akun user ter-flag Discord.
+    const now = Date.now();
+    this._missCache = this._missCache || new Map();
+    const lastMiss = this._missCache.get(channelId);
+    if (lastMiss && now - lastMiss < 10 * 60 * 1000) return null;
+
+    const c = this.clients.find(cl => cl.isReady?.() && cl.user);
+    if (c) {
       try {
         const fetched = await c.channels?.fetch(channelId).catch(() => null);
         if (fetched) return fetched;
       } catch (_) {}
     }
+    this._missCache.set(channelId, now);
+    if (this._missCache.size > 2000) this._missCache.clear();
     return null;
   }
 

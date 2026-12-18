@@ -199,7 +199,7 @@ class DiscordBotPool {
     const before = this.tokens.length;
     this.tokens = this.tokens.filter(t => {
       const cached = this.cache.get(t);
-      if (cached?.id === target || t === target) return false;
+      if (cached?.id === target || t === target || this._mask(t) === target) return false;
       return true;
     });
     if (this.tokens.length < before) {

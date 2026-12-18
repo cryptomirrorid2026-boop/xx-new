@@ -27,10 +27,13 @@ module.exports = {
       max_memory_restart: MAX_RAM,
       node_args: "--max-old-space-size=512 --expose-gc",
       autorestart: true,
-      exp_backoff_restart_delay: 100,
-      restart_delay: 2000,
-      kill_timeout: 3000,
-      cron_restart: "0 */12 * * *",
+      // Restart beruntun = login ulang beruntun = token Discord di-reset.
+      // Jeda panjang + backoff eksponensial, dan TANPA cron_restart terjadwal.
+      exp_backoff_restart_delay: 30000,
+      restart_delay: 30000,
+      min_uptime: 60000,
+      max_restarts: 10,
+      kill_timeout: 5000,
       env: {
         NODE_ENV: "production",
         PORT: PORT,

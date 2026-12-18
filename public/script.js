@@ -1514,7 +1514,7 @@ async function loadBotPool() {
                 <td style="font-family:monospace;font-size:0.8rem;">${b.tokenMasked || '••••••••'}</td>
                 <td>${b.valid ? '<span class="tag" style="background:rgba(16,185,129,.1);color:var(--success-color);">🟢 Valid</span>' : '<span class="tag" style="background:rgba(239,68,68,.1);color:#f87171;">🔴 Error</span>'}</td>
                 <td>
-                    <button class="btn-danger btn-sm btn-delete-botpool" data-id="${b.id || b.token}" title="Hapus Bot" style="padding:4px 8px;">
+                    <button class="btn-danger btn-sm btn-delete-botpool" data-id="${escapeHtml(b.id || b.tokenMasked || '')}" title="Hapus Bot" style="padding:4px 8px;">
                         <i class='bx bx-trash'></i>
                     </button>
                 </td>
@@ -1736,7 +1736,7 @@ function renderBots() {
     tgState.forEach((bot, i) => {
         const d = document.createElement('div');
         d.className = 'input-group';
-        d.innerHTML = `<div class="id-badge">${bot.id}</div><input type="password" value="${bot.token}" placeholder="1234567890:AAH..." class="bot-token-input" data-idx="${i}">${bot.username ? `<span class="account-name-badge" title="${bot.username}">${bot.username}</span>` : ''}<button class="btn-danger btn-remove-bot" data-idx="${i}"><i class='bx bx-x'></i></button>`;
+        d.innerHTML = `<div class="id-badge">${bot.id}</div><input type="password" value="${escapeHtml(bot.token || '')}" placeholder="1234567890:AAH..." title="${escapeHtml(bot.preview || '')}" autocomplete="off" class="bot-token-input" data-idx="${i}">${bot.username ? `<span class="account-name-badge" title="${bot.username}">${bot.username}</span>` : ''}<button class="btn-danger btn-remove-bot" data-idx="${i}"><i class='bx bx-x'></i></button>`;
         c.appendChild(d);
     });
     c.querySelectorAll('.btn-remove-bot').forEach(b => b.addEventListener('click', () => { tgState.splice(+b.dataset.idx, 1); renderBots(); }));
@@ -1754,17 +1754,20 @@ function renderTokens() {
         const error = typeof item === 'object' ? (item.error || '') : '';
         
         let badgeHtml = '';
-        if (tag) {
-            badgeHtml = `<span class="account-name-badge badge-online" title="Online: ${tag}"><i class='bx bx-check-circle'></i> ${tag}</span>`;
+        if (status === 'error') {
+            const errText = error || 'Token tidak valid / gagal login';
+            const shortErr = errText.length > 24 ? errText.substring(0, 24) + '...' : errText;
+            const label = tag ? `${tag} • ${shortErr}` : shortErr;
+            badgeHtml = `<span class="account-name-badge badge-danger" title="${escapeHtml(errText)}"><i class='bx bx-error-circle'></i> ${escapeHtml(label)}</span>`;
+        } else if (tag) {
+            badgeHtml = `<span class="account-name-badge badge-online" title="Online: ${escapeHtml(tag)}"><i class='bx bx-check-circle'></i> ${escapeHtml(tag)}</span>`;
         } else if (status === 'connecting') {
             badgeHtml = `<span class="account-name-badge badge-warning" title="Sedang menghubungkan ke Discord..."><i class='bx bx-loader-alt bx-spin'></i> Menghubungkan...</span>`;
-        } else if (status === 'error') {
-            badgeHtml = `<span class="account-name-badge badge-danger" title="${error || 'Token tidak valid / gagal login'}"><i class='bx bx-error-circle'></i> ${error ? (error.length > 20 ? error.substring(0, 20) + '...' : error) : 'Gagal Login'}</span>`;
         }
 
         const d = document.createElement('div');
         d.className = 'input-group';
-        d.innerHTML = `<div class="id-badge"><i class='bx bxl-discord'></i></div><input type="password" value="${token}" placeholder="Discord Token..." class="dc-token-input" data-idx="${i}">${badgeHtml}<button class="btn-danger btn-remove-token" data-idx="${i}"><i class='bx bx-x'></i></button>`;
+        d.innerHTML = `<div class="id-badge"><i class='bx bxl-discord'></i></div><input type="password" value="${escapeHtml(token)}" placeholder="Discord Token..." title="${escapeHtml(item.preview || '')}" autocomplete="off" class="dc-token-input" data-idx="${i}">${badgeHtml}<button class="btn-danger btn-remove-token" data-idx="${i}"><i class='bx bx-x'></i></button>`;
         c.appendChild(d);
     });
     c.querySelectorAll('.btn-remove-token').forEach(b => b.addEventListener('click', () => { dcState.splice(+b.dataset.idx, 1); renderTokens(); }));

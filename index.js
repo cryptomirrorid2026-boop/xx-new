@@ -42,6 +42,7 @@ const { registerTgToDiscordHandlers, disconnectAll: disconnectAllTg2Dc } = requi
 const memoryGuard           = require('./utils/memoryGuard');
 const autoLinkManager       = require('./utils/autoLinkManager');
 const promoManager          = require('./utils/promoManager');
+const loginGuard            = require('./utils/loginGuard');
 
 // ─── Banner ───────────────────────────────────────────────────────────────────
 logger.banner();
@@ -381,8 +382,18 @@ if (discordTokens.length === 0) {
   if (tgFallbackTimer.unref) tgFallbackTimer.unref();
 }
 
+loginGuard.prune(discordTokens);
+logger.info(`🛡️ Login Guard aktif: maks ${loginGuard.limits.perHour} login/jam & ${loginGuard.limits.perDay} login/hari per akun (mencegah token di-reset Discord)`);
+
 discordTokens.forEach((token, idx) => {
   const accountNum = idx + 1;
+
+  // Token yang sudah tercatat mati (4004) tidak dicoba login lagi sampai diganti di .env
+  if (loginGuard.isRevoked(token)) {
+    logger.error(`Discord Akun #${accountNum} dilewati: token sudah di-revoke Discord sebelumnya. Ganti dengan token baru di DISCORD_TOKENS.`);
+    discordRegistry.setStatus(token, 'error', null, 'Token mati (4004) — ganti token baru');
+    return;
+  }
 
   discordRegistry.setStatus(token, 'connecting');
 
@@ -437,6 +448,13 @@ discordTokens.forEach((token, idx) => {
   let reconnectTimer = null;
 
   client.on('shardDisconnect', (event, shardId) => {
+    if (event.code === 4004) {
+      logger.error(`Discord Akun #${accountNum} token di-revoke Discord (Code 4004: Authentication failed)! Menghentikan auto-reconnect agar akun tidak ter-flag.`);
+      discordRegistry.setStatus(token, 'error', null, 'Session Expired (4004)');
+      loginGuard.markRevoked(token, '4004');
+      try { client.destroy(); } catch (_) {}
+      return;
+    }
     logger.warn(`Discord Akun #${accountNum} (Shard ${shardId}) terputus! Code: ${event.code}. Auto-reconnect berjalan...`);
     discordRegistry.setStatus(token, 'error', null, `Disconnected (${event.code})`);
   });
@@ -451,12 +469,28 @@ discordTokens.forEach((token, idx) => {
     discordRegistry.setStatus(token, 'online');
   });
 
-  logger.info(`Login Discord Akun #${accountNum}...`);
-  client.login(token).catch(err => {
-    logger.error(`Akun #${accountNum} gagal login!`, err.message);
-    logger.warn('Periksa token di DISCORD_TOKENS');
-    discordRegistry.setStatus(token, 'error', null, err.message);
-  });
+  // Jeda bertahap antar akun + acak (pola login tidak serentak / tidak robotik)
+  const staggerMs = idx * 8000 + Math.floor(Math.random() * 3000);
+  const guardWaitMs = loginGuard.getWaitMs(token);
+  const loginDelayMs = Math.max(staggerMs, guardWaitMs);
+  if (guardWaitMs > staggerMs) {
+    const mins = Math.ceil(guardWaitMs / 60000);
+    logger.warn(`🛡️ Login Guard: Akun #${accountNum} terlalu sering login ulang (restart beruntun). Login ditunda ${mins} menit agar token tidak di-reset Discord.`);
+    discordRegistry.setStatus(token, 'connecting', null, `Ditunda ${mins} menit (Login Guard)`);
+  }
+  const loginTimer = setTimeout(() => {
+    logger.info(`Login Discord Akun #${accountNum}${loginDelayMs > 0 ? ` (jeda aman ${Math.round(loginDelayMs / 1000)}s)` : ''}...`);
+    loginGuard.recordLogin(token);
+    client.login(token).catch(err => {
+      logger.error(`Akun #${accountNum} gagal login!`, err.message);
+      logger.warn('Periksa token di DISCORD_TOKENS');
+      discordRegistry.setStatus(token, 'error', null, err.message);
+      if (/invalid token|TOKEN_INVALID|4004|authentication failed/i.test(err.message || '') || err.code === 'TOKEN_INVALID') {
+        loginGuard.markRevoked(token, err.message);
+      }
+    });
+  }, loginDelayMs);
+
 });
 
 // ─── Statistik Periodik (tiap 30 menit) ──────────────────────────────────────

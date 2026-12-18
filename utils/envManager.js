@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const logger = require('./logger');
 const tgManager = require('./telegramManager');
 const discordRegistry = require('./discordRegistry');
@@ -14,7 +15,39 @@ const tgUserbotRegistry = require('./tgUserbotRegistry');
 
 const ENV_PATH = path.join(__dirname, '..', '.env');
 
+// ─── Proteksi Rahasia ─────────────────────────────────────────
+// Token/secret TIDAK PERNAH dikirim utuh ke browser. Browser hanya menerima
+// placeholder "__KEEP__:<hash>" yang dikirim balik saat save dan di-resolve
+// kembali ke nilai aslinya di server.
+const KEEP_PREFIX = '__KEEP__:';
+function secretRef(value) {
+  if (!value) return '';
+  return KEEP_PREFIX + crypto.createHash('sha256').update(String(value)).digest('hex').substring(0, 16);
+}
+function isSecretRef(value) {
+  return typeof value === 'string' && value.startsWith(KEEP_PREFIX);
+}
+function maskPreview(value) {
+  const s = String(value || '');
+  if (s.length < 12) return '••••••••';
+  return s.substring(0, 4) + '••••••••' + s.substring(s.length - 4);
+}
+
 class EnvManager {
+  /**
+   * Resolve placeholder __KEEP__:<hash> kembali ke nilai asli dari daftar kandidat.
+   * Mengembalikan null jika placeholder tidak cocok dengan nilai apapun.
+   */
+  resolveSecret(value, candidates = []) {
+    if (!isSecretRef(value)) return value;
+    for (const c of candidates) {
+      if (c && secretRef(c) === value) return c;
+    }
+    return null;
+  }
+
+  isSecretRef(value) { return isSecretRef(value); }
+
   /**
    * Membaca semua key-value dari .env
    */
@@ -103,7 +136,8 @@ class EnvManager {
       env.DISCORD_TOKENS.split(',').map(t => t.trim()).filter(Boolean).forEach(t => {
         const info = discordRegistry.getInfo ? discordRegistry.getInfo(t) : { tag: discordRegistry.getTag(t) || '' };
         discordTokens.push({
-          token: t,
+          token: secretRef(t),
+          preview: maskPreview(t),
           tag: info.tag || '',
           status: info.status || '',
           error: info.error || ''
@@ -117,7 +151,7 @@ class EnvManager {
       const key = `TELEGRAM_BOT_${i}`;
       if (env[key] && !env[key].includes('ISI_')) {
         const username = tgManager.names ? tgManager.names.get(String(i)) || '' : '';
-        telegramBots.push({ id: i, token: env[key], username });
+        telegramBots.push({ id: i, token: secretRef(env[key]), preview: maskPreview(env[key]), username });
       }
     }
     
@@ -146,8 +180,8 @@ class EnvManager {
       healthPort: env.HEALTH_PORT || '3000',
       forwardReactions: env.FORWARD_REACTIONS !== 'false', // Default true
       tgApiId: env.TG_API_ID || '',
-      tgApiHash: env.TG_API_HASH || '',
-      tgUserSession: rawTgSessions,
+      tgApiHash: secretRef(env.TG_API_HASH || ''),
+      tgUserSession: secretRef(rawTgSessions),
       tgUserbot: tgUserbotRegistry.getSummary(rawTgSessions),
       dcReplyQuote: env.DC_TO_DC_REPLY_QUOTE !== 'false',
       dcStripInvites: env.DC_TO_DC_STRIP_INVITES !== 'false',

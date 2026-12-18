@@ -54,8 +54,8 @@ if exist "data\tunnel.pid" del /f /q "data\tunnel.pid" >nul 2>&1
 node --max-old-space-size=1024 --expose-gc index.js
 
 echo.
-echo  [WARN] Bot terhenti. Mengulang kembali dalam 3 detik...
-timeout /t 3 /nobreak >nul
+echo  [WARN] Bot terhenti. Mengulang kembali dalam 60 detik (jeda aman token Discord)...
+timeout /t 60 /nobreak >nul
 goto restart
 
 echo.

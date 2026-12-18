@@ -115,6 +115,31 @@ echo.
 echo Menambahkan file ke stage tracking (git add -A)...
 git add -A
 
+:: ── PENGAMAN ANTI-BOCOR TOKEN ─────────────────────────────────
+:: Token Discord yang ter-upload ke GitHub publik akan LANGSUNG di-revoke otomatis.
+:: Batalkan commit jika ada file .env / token / webhook yang ikut ter-stage.
+echo Memeriksa kebocoran token / rahasia sebelum commit...
+set "LEAK_FOUND=0"
+git diff --cached --name-only | findstr /R /I "^\.env$ \.env\. ^data/.*\.json$ \.db$ \.session$" | findstr /V /I "\.example\." >nul 2>&1 && set "LEAK_FOUND=1"
+git grep --cached -I -q -E "[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}" >nul 2>&1 && set "LEAK_FOUND=1"
+git grep --cached -I -q -E "discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,}" >nul 2>&1 && set "LEAK_FOUND=1"
+git grep --cached -I -q -E "[0-9]{8,10}:AA[A-Za-z0-9_-]{33}" >nul 2>&1 && set "LEAK_FOUND=1"
+if "!LEAK_FOUND!"=="1" (
+    color 0C
+    echo.
+    echo ================================================================
+    echo   [BAHAYA] Terdeteksi TOKEN / RAHASIA di file yang akan di-upload!
+    echo   Upload DIBATALKAN agar token akun Discord tidak di-revoke.
+    echo ================================================================
+    git diff --cached --name-only | findstr /R /I "^\.env$ \.env\. ^data/.*\.json$ \.db$ \.session$"
+    git grep --cached -I -l -E "[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}|discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{33}"
+    git reset -q
+    echo.
+    pause
+    exit /b 1
+)
+echo [OK] Tidak ada token yang bocor.
+
 echo Membuat commit: "!USER_MSG!"...
 git commit -m "!USER_MSG!"
 if !errorlevel! neq 0 (

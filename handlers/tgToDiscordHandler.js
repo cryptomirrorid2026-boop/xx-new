@@ -94,6 +94,12 @@ async function resolveDynamicRole(guildId, roleName) {
   let role = guild.roles.cache.find(r => r.name.toLowerCase() === roleName.toLowerCase());
   if (role) return role.id;
   
+  // Throttle: fetch roles via REST maksimal 1x per 10 menit per guild (proteksi akun user)
+  global.__tg2dcRoleFetch = global.__tg2dcRoleFetch || new Map();
+  const lastFetch = global.__tg2dcRoleFetch.get(guildId) || 0;
+  if (Date.now() - lastFetch < 10 * 60 * 1000) return null;
+  global.__tg2dcRoleFetch.set(guildId, Date.now());
+
   try {
     const roles = await guild.roles.fetch();
     role = roles.find(r => r.name.toLowerCase() === roleName.toLowerCase());

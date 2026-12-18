@@ -512,12 +512,12 @@ class ChannelStore {
 
     logger.info(`🛡️ [Channel Health 24/7] Auto-checker aktif! Memeriksa status berkala setiap ${Math.round(intervalMs / 60000)} menit.`);
 
-    // Jalankan pemeriksaan awal segera (delay 5 detik agar cache Discord terisi)
+    // Jalankan pemeriksaan awal setelah seluruh akun selesai login bertahap (delay 25 detik)
     setTimeout(() => {
       this.checkAllChannelsHealth(discordRegistry).catch(err => {
         logger.warn('[Channel Health 24/7] Error pada cek awal:', err.message);
       });
-    }, 5000);
+    }, 25000);
 
     // Jalankan berulang 24 jam nonstop
     this.autoHealthTimer = setInterval(() => {
@@ -574,7 +574,9 @@ class ChannelStore {
       let errorReason = null;
       let checkStatus = 'ok';
 
-      // 1. Cek di cache memori Discord
+      // 1. Cek murni dari cache memori Gateway Discord (0 request REST API — aman 100% dari deteksi anti-spam/selfbot Discord!)
+      // Catatan: Payload READY & event real-time Discord sudah memuat 100% seluruh channel dari semua server yang diikuti akun.
+      // Memanggil REST c.channels.fetch(id) beruntun pada user token justru memicu rentetan 403/404 yang membuat token di-revoke Discord.
       if (cachedChannelMap.has(id)) {
         const cachedCh = cachedChannelMap.get(id);
         if (cachedCh && cachedCh.viewable === false) {
@@ -586,49 +588,10 @@ class ChannelStore {
           checkStatus = 'ok';
           errorReason = null;
         }
-      }
-
-      // 2. Jika tidak ada di cache, coba fetch dengan proteksi rate limit
-      if (!found && checkStatus !== 'no_access') {
-        for (const c of readyClients) {
-          try {
-            // Beri jeda kecil agar aman dari rate limit REST API
-            await new Promise(r => setTimeout(r, 60));
-            const fetched = await c.channels?.fetch(id).catch(err => {
-              if (err.code === 10003) {
-                errorReason = 'Channel dihapus atau tidak ditemukan di Discord (Code 10003: Unknown Channel)';
-                checkStatus = 'not_found';
-              } else if (err.code === 50001) {
-                errorReason = 'Bot tidak ada di server ini atau tidak memiliki izin akses (Code 50001: Missing Access)';
-                checkStatus = 'no_access';
-              } else if (err.code === 50004) {
-                errorReason = 'Server Discord sedang down/tidak dapat diakses (Code 50004)';
-                checkStatus = 'inactive';
-              } else if (err.status === 429) {
-                errorReason = 'Discord API rate limit hit';
-              } else {
-                errorReason = err.message;
-              }
-              return null;
-            });
-
-            if (fetched) {
-              if (fetched.viewable === false) {
-                found = false;
-                checkStatus = 'no_access';
-                errorReason = 'Bot tidak memiliki hak akses melihat channel ini (viewable: false)';
-              } else {
-                found = true;
-                checkStatus = 'ok';
-                errorReason = null;
-                cachedChannelMap.set(id, fetched);
-                break;
-              }
-            }
-          } catch (e) {
-            errorReason = e.message;
-          }
-        }
+      } else {
+        found = false;
+        checkStatus = 'not_found';
+        errorReason = 'Channel tidak ditemukan di server akun Discord yang aktif (dihapus atau akun belum join server)';
       }
 
       if (found) {

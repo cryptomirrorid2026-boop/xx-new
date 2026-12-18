@@ -294,6 +294,20 @@ class PromoManager {
     const rawToken = this._cleanToken(tokenObj.token);
     if (!rawToken) return null;
 
+    // Proteksi: jangan pernah login token yang juga dipakai akun Mirror (2 sesi bersamaan = token di-reset)
+    const mirrorTokens = String(process.env.DISCORD_TOKENS || '').split(/[\r\n,]+/).map(t => this._cleanToken(t)).filter(Boolean);
+    if (mirrorTokens.includes(rawToken)) {
+      tokenObj.enabled = false;
+      tokenObj.status = 'DISABLED';
+      tokenObj.errorMsg = 'Diblokir: token ini dipakai akun Mirror. Gunakan akun terpisah untuk promo.';
+      logger.warn(`[PromoBot] Token "${tokenObj.name}" dinonaktifkan — sama dengan akun Mirror (mencegah sesi ganda).`);
+      try { this._save(); } catch (_) {}
+      return null;
+    }
+
+    // Token mati (4004) tidak boleh dicoba login berulang — hanya login ulang jika user mengganti token
+    if (tokenObj.status === 'INVALID_TOKEN') return null;
+
     if (this.clients.has(tokenObj.id)) {
       const existing = this.clients.get(tokenObj.id);
       if (existing.isReady) return existing.client;
@@ -347,16 +361,26 @@ class PromoManager {
       logger.warn(`[PromoBot] Akun marketing ${tokenObj.tag || tokenObj.id} error:`, err.message);
     });
 
-    client.on('shardDisconnect', () => {
+    client.on('shardDisconnect', (event) => {
       entry.isReady = false;
-      entry.status = 'DISCONNECTED';
-      tokenObj.status = 'DISCONNECTED';
+      if (event && event.code === 4004) {
+        // Token sudah di-revoke: hentikan total, jangan reconnect berulang (memperparah flag akun)
+        entry.status = 'INVALID_TOKEN';
+        tokenObj.status = 'INVALID_TOKEN';
+        tokenObj.errorMsg = 'Token di-revoke Discord (4004). Ganti token baru.';
+        try { client.destroy(); } catch (_) {}
+        this.clients.delete(tokenObj.id);
+      } else {
+        entry.status = 'DISCONNECTED';
+        tokenObj.status = 'DISCONNECTED';
+      }
       this._save();
     });
 
     client.login(rawToken).catch((err) => {
-      entry.status = 'INVALID_TOKEN';
-      tokenObj.status = 'INVALID_TOKEN';
+      const invalid = /invalid token|4004|authentication failed|TOKEN_INVALID/i.test(err.message || '') || err.code === 'TOKEN_INVALID';
+      entry.status = invalid ? 'INVALID_TOKEN' : 'ERROR';
+      tokenObj.status = invalid ? 'INVALID_TOKEN' : 'ERROR';
       tokenObj.errorMsg = err.message;
       this._save();
       logger.error(`[PromoBot] Gagal login akun ${tokenObj.id}:`, err.message);
@@ -442,6 +466,12 @@ class PromoManager {
     const existing = this.state.tokens.find(t => this._cleanToken(t.token) === cleaned);
     if (existing) throw new Error('Token ini sudah terdaftar dalam pool promo!');
 
+    // Tolak token yang sedang dipakai sebagai akun Mirror (mencegah 2 sesi gateway bersamaan untuk 1 akun)
+    const mirrorTokens = String(process.env.DISCORD_TOKENS || '').split(/[\r\n,]+/).map(t => this._cleanToken(t)).filter(Boolean);
+    if (mirrorTokens.includes(cleaned)) {
+      throw new Error('Token ini sedang dipakai sebagai akun Mirror. Jangan gunakan akun yang sama untuk promo — bisa membuat token di-reset Discord.');
+    }
+
     const id = 'tok_' + Date.now().toString(36) + Math.random().toString(36).substring(2, 5);
     const tokenObj = {
       id,
@@ -509,6 +539,13 @@ class PromoManager {
   }
 
   importTokensFromMirror() {
+    // DINONAKTIFKAN (KEAMANAN AKUN): akun mirror TIDAK BOLEH dipakai untuk DM massal/promo.
+    // Satu token yang login 2x bersamaan (mirror + promo) ditambah aktivitas DM massal adalah
+    // pemicu utama Discord me-reset token / mengunci akun. Gunakan akun terpisah khusus promo.
+    throw new Error('Import token dari Mirror Bot dinonaktifkan demi keamanan akun. Gunakan akun Discord terpisah khusus untuk promosi.');
+  }
+
+  _legacyImportTokensFromMirror() {
     if (!this.discordRegistry) {
       throw new Error('discordRegistry mirror bot tidak tersedia!');
     }

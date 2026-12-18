@@ -271,7 +271,10 @@ class HistoryForwardManager {
     const channel = await discordRegistry.findChannel(sourceChannelId);
     if (!channel) throw new Error('Channel sumber tidak ditemukan / tidak ada akses');
 
-    const limit   = Math.max(0, parseInt(opts.limit ?? 500, 10) || 0);
+    // Batas aman: maks 3000 pesan per job (0/semua juga dibatasi) agar akun user tidak ter-flag scraping
+    const HISTORY_SAFE_MAX = parseInt(process.env.HISTORY_SAFE_MAX || '3000', 10);
+    let limit   = Math.max(0, parseInt(opts.limit ?? 500, 10) || 0);
+    if (limit === 0 || limit > HISTORY_SAFE_MAX) limit = HISTORY_SAFE_MAX;
     const delayMs = Math.min(60000, Math.max(200, parseInt(opts.delayMs ?? 1000, 10) || 1000));
 
     const tsMode = ['subtext', 'username', 'both', 'off'].includes(opts.timestampMode)
@@ -354,7 +357,8 @@ class HistoryForwardManager {
         } catch (err) {
           const status = err.status || err.httpStatus || err.response?.status;
           if (status === 429) {
-            const wait = (err.retry_after || err.retryAfter || 3) * 1000;
+            // Kena rate limit = sinyal bahaya: tunggu 2x lebih lama dari yang diminta Discord + minimal 30 detik
+            const wait = Math.max(30000, (err.retry_after || err.retryAfter || 3) * 2000);
             logger.warn(`HistoryForward: fetch rate limited, tunggu ${wait}ms`);
             await sleep(wait);
           } else {
@@ -376,8 +380,9 @@ class HistoryForwardManager {
       job.fetchCount = collected.length; // update progress fetch
       if (limit > 0 && collected.length >= limit) break;
 
-      // jeda kecil antar fetch agar tidak kena rate limit fetch
-      await sleep(600);
+      // Jeda acak 3–6 detik antar fetch: menarik histori cepat dengan akun user = pola scraping
+      // yang memicu Discord me-reset token. Lebih lambat tapi akun tetap aman.
+      await sleep(3000 + Math.floor(Math.random() * 3000));
     }
 
     // Potong sesuai limit
@@ -497,7 +502,7 @@ class HistoryForwardManager {
         const m = await channel.messages.fetch(id);
         if (m) msgs.push(m);
       } catch (_) {}
-      await sleep(250);
+      await sleep(1500 + Math.floor(Math.random() * 1500));
     }
 
     if (msgs.length === 0) throw new Error('Semua pesan gagal tidak bisa diambil ulang (mungkin sudah dihapus)');
